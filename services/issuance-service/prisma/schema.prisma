@@ -1,0 +1,81 @@
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum CertificateStatus {
+  active
+  revoked
+  replaced
+}
+
+enum DeliveryChannel {
+  whatsapp
+  sms
+}
+
+enum DeliveryStatus {
+  pending
+  succeeded
+  failed
+}
+
+model Certificate {
+  id                   String            @id @default(uuid()) @db.Uuid
+  certNumber           String            @unique @map("cert_number")
+  status               CertificateStatus @default(active)
+  batchId              String            @map("batch_id") @db.Uuid
+  candidateId          String            @map("candidate_id") @db.Uuid
+  courseId             String            @map("course_id") @db.Uuid
+  candidateName        String            @map("candidate_name")
+  courseName           String            @map("course_name")
+  ruleVersionId        String            @map("rule_version_id") @db.Uuid
+  pdfPath              String            @map("pdf_path")
+  sha256Hash           String            @map("sha256_hash") @db.VarChar(64)
+  replacesCertNumber   String?           @map("replaces_cert_number")
+  replacedByCertNumber String?           @map("replaced_by_cert_number")
+  issuedAt             DateTime          @default(now()) @map("issued_at") @db.Timestamptz(3)
+  revokedAt            DateTime?         @map("revoked_at") @db.Timestamptz(3)
+  deliveryAttempts     DeliveryAttempt[]
+
+  @@index([batchId])
+  @@map("certificates")
+}
+
+model DeliveryAttempt {
+  id            String          @id @default(uuid()) @db.Uuid
+  certificateId String          @map("certificate_id") @db.Uuid
+  channel       DeliveryChannel
+  status        DeliveryStatus  @default(pending)
+  attemptCount  Int             @default(0) @map("attempt_count")
+  lastError     String?         @map("last_error")
+  updatedAt     DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
+  certificate   Certificate     @relation(fields: [certificateId], references: [id])
+
+  @@unique([certificateId, channel])
+  @@map("delivery_attempts")
+}
+
+model ProcessedEvent {
+  eventId     String   @id @map("event_id") @db.Uuid
+  processedAt DateTime @default(now()) @map("processed_at") @db.Timestamptz(3)
+
+  @@map("processed_events")
+}
+
+model OutboxEvent {
+  id            String    @id @default(uuid()) @db.Uuid
+  eventType     String    @map("event_type")
+  correlationId String    @map("correlation_id")
+  envelope      Json      @db.JsonB
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  publishedAt   DateTime? @map("published_at") @db.Timestamptz(3)
+
+  @@index([publishedAt, createdAt])
+  @@map("outbox_events")
+}

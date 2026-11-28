@@ -1,0 +1,198 @@
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum UserRole {
+  centre
+  district_officer
+  quality_officer
+  state_office
+  candidate
+}
+
+enum BatchStatus {
+  draft
+  submitted
+  district_review
+  quality_review
+  state_review
+  returned
+  rejected
+  approved
+}
+
+enum ApprovalStage {
+  district_review
+  quality_review
+  state_review
+}
+
+enum ApprovalDecision {
+  approve
+  return_for_correction
+  reject
+}
+
+enum CorrectionStatus {
+  open
+  resolved
+}
+
+model User {
+  id              String              @id @default(uuid()) @db.Uuid
+  name            String
+  email           String              @unique
+  role            UserRole
+  createdAt       DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+  delegationsFrom Delegation[]        @relation("DelegationFrom")
+  delegationsTo   Delegation[]        @relation("DelegationTo")
+  batches         Batch[]
+  candidacies     BatchCandidate[]    @relation("Candidate")
+  overrides       BatchCandidate[]    @relation("OverrideOfficer")
+  approvalVotes   ApprovalVote[]
+  corrections     CorrectionRequest[]
+  auditLogs       AuditLog[]
+
+  @@map("users")
+}
+
+model Course {
+  id           String              @id @default(uuid()) @db.Uuid
+  name         String
+  code         String              @unique
+  ruleVersions CourseRuleVersion[]
+
+  @@map("courses")
+}
+
+model CourseRuleVersion {
+  id        String   @id @default(uuid()) @db.Uuid
+  courseId  String   @map("course_id") @db.Uuid
+  version   Int
+  /// JSON object with minAttendance, minMarks, requiresPractical and minPracticalMarks.
+  rules     Json     @db.JsonB
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  course    Course   @relation(fields: [courseId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  batches   Batch[]
+
+  @@unique([courseId, version])
+  @@unique([id, courseId])
+  @@map("course_rule_versions")
+}
+
+model Delegation {
+  id            String   @id @default(uuid()) @db.Uuid
+  fromOfficerId String   @map("from_officer_id") @db.Uuid
+  toOfficerId   String   @map("to_officer_id") @db.Uuid
+  startsAt      DateTime @map("starts_at") @db.Timestamptz(3)
+  endsAt        DateTime @map("ends_at") @db.Timestamptz(3)
+  active        Boolean  @default(true)
+  fromOfficer   User     @relation("DelegationFrom", fields: [fromOfficerId], references: [id])
+  toOfficer     User     @relation("DelegationTo", fields: [toOfficerId], references: [id])
+
+  @@index([fromOfficerId, active, startsAt, endsAt])
+  @@map("delegations")
+}
+
+model Batch {
+  id                 String              @id @default(uuid()) @db.Uuid
+  centreId           String              @map("centre_id") @db.Uuid
+  courseId           String              @map("course_id") @db.Uuid
+  ruleVersionId      String              @map("rule_version_id") @db.Uuid
+  status             BatchStatus         @default(draft)
+  slaDeadline        DateTime?           @map("sla_deadline") @db.Timestamptz(3)
+  createdAt          DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime            @updatedAt @map("updated_at") @db.Timestamptz(3)
+  centre             User                @relation(fields: [centreId], references: [id])
+  ruleVersion        CourseRuleVersion   @relation(fields: [ruleVersionId, courseId], references: [id, courseId], onDelete: Restrict, onUpdate: Restrict)
+  candidates         BatchCandidate[]
+  votes              ApprovalVote[]
+  correctionRequests CorrectionRequest[]
+
+  @@index([status, slaDeadline])
+  @@map("batches")
+}
+
+model BatchCandidate {
+  id                 String   @id @default(uuid()) @db.Uuid
+  batchId            String   @map("batch_id") @db.Uuid
+  candidateId        String   @map("candidate_id") @db.Uuid
+  attendance         Decimal  @db.Decimal(7, 2)
+  marks              Decimal  @db.Decimal(7, 2)
+  practicalMarks     Decimal? @map("practical_marks") @db.Decimal(7, 2)
+  qualified          Boolean?
+  ruleEvaluationJson Json?    @map("rule_evaluation_json") @db.JsonB
+  overrideFlag       Boolean  @default(false) @map("override_flag")
+  overrideReason     String?  @map("override_reason")
+  overriddenBy       String?  @map("overridden_by") @db.Uuid
+  batch              Batch    @relation(fields: [batchId], references: [id])
+  candidate          User     @relation("Candidate", fields: [candidateId], references: [id])
+  overrideOfficer    User?    @relation("OverrideOfficer", fields: [overriddenBy], references: [id], onDelete: Restrict)
+
+  @@unique([batchId, candidateId])
+  @@map("batch_candidates")
+}
+
+model ApprovalVote {
+  id        String           @id @default(uuid()) @db.Uuid
+  batchId   String           @map("batch_id") @db.Uuid
+  officerId String           @map("officer_id") @db.Uuid
+  stage     ApprovalStage
+  decision  ApprovalDecision
+  comment   String?
+  createdAt DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  batch     Batch            @relation(fields: [batchId], references: [id])
+  officer   User             @relation(fields: [officerId], references: [id])
+
+  @@unique([batchId, officerId, stage])
+  @@map("approval_votes")
+}
+
+model CorrectionRequest {
+  id          String           @id @default(uuid()) @db.Uuid
+  batchId     String           @map("batch_id") @db.Uuid
+  requestedBy String           @map("requested_by") @db.Uuid
+  stage       ApprovalStage
+  reason      String
+  status      CorrectionStatus @default(open)
+  createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  resolvedAt  DateTime?        @map("resolved_at") @db.Timestamptz(3)
+  batch       Batch            @relation(fields: [batchId], references: [id])
+  requester   User             @relation(fields: [requestedBy], references: [id])
+
+  @@index([batchId, status])
+  @@map("correction_requests")
+}
+
+model AuditLog {
+  id            String   @id @default(uuid()) @db.Uuid
+  actorId       String?  @map("actor_id") @db.Uuid
+  action        String
+  entityType    String   @map("entity_type")
+  entityId      String   @map("entity_id") @db.Uuid
+  details       Json?    @db.JsonB
+  correlationId String   @map("correlation_id")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  actor         User?    @relation(fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([entityType, entityId, createdAt])
+  @@map("audit_logs")
+}
+
+model OutboxEvent {
+  id            String    @id @default(uuid()) @db.Uuid
+  eventType     String    @map("event_type")
+  correlationId String    @map("correlation_id")
+  envelope      Json      @db.JsonB
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  publishedAt   DateTime? @map("published_at") @db.Timestamptz(3)
+
+  @@index([publishedAt, createdAt])
+  @@map("outbox_events")
+}

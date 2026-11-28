@@ -1,0 +1,142 @@
+x-backend-health: &backend-health
+  test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + process.env.PORT + '/health', {signal: AbortSignal.timeout(2500)}).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+  interval: 5s
+  timeout: 4s
+  retries: 12
+  start_period: 20s
+
+x-broker-env: &broker-env
+  RABBITMQ_URL: amqp://${RABBITMQ_USER:-skillpass}:${RABBITMQ_PASSWORD:-skillpass_local}@rabbitmq:5672?heartbeat=10
+  RABBITMQ_RETRY_DELAY_MS: ${RABBITMQ_RETRY_DELAY_MS:-5000}
+
+x-backend-dependencies: &backend-dependencies
+  postgres:
+    condition: service_healthy
+  rabbitmq-policy:
+    condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-skillpass_admin}
+      WORKFLOW_DB_PASSWORD: ${WORKFLOW_DB_PASSWORD:-workflow_local}
+      ISSUANCE_DB_PASSWORD: ${ISSUANCE_DB_PASSWORD:-issuance_local}
+      VERIFICATION_DB_PASSWORD: ${VERIFICATION_DB_PASSWORD:-verification_local}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infra/postgres/init-dbs.sql:/docker-entrypoint-initdb.d/01-init-dbs.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-skillpass}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-skillpass_local}
+    ports:
+      - "127.0.0.1:15672:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  rabbitmq-policy:
+    image: node:22-bookworm-slim
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      RABBITMQ_USER: ${RABBITMQ_USER:-skillpass}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-skillpass_local}
+    volumes:
+      - ./infra/rabbitmq/apply-policy.cjs:/apply-policy.cjs:ro
+    command: ["node", "/apply-policy.cjs"]
+
+  workflow-service:
+    build:
+      context: .
+      dockerfile: services/workflow-service/Dockerfile
+    ports:
+      - "127.0.0.1:4001:4001"
+    environment:
+      <<: *broker-env
+      DATABASE_URL: postgresql://workflow_app:${WORKFLOW_DB_PASSWORD:-workflow_local}@postgres:5432/workflow_db?connect_timeout=2&socket_timeout=3
+      PORT: 4001
+    healthcheck: *backend-health
+    depends_on: *backend-dependencies
+    restart: unless-stopped
+
+  issuance-service:
+    build:
+      context: .
+      dockerfile: services/issuance-service/Dockerfile
+    ports:
+      - "127.0.0.1:4002:4002"
+    environment:
+      <<: *broker-env
+      DATABASE_URL: postgresql://issuance_app:${ISSUANCE_DB_PASSWORD:-issuance_local}@postgres:5432/issuance_db?connect_timeout=2&socket_timeout=3
+      PORT: 4002
+    healthcheck: *backend-health
+    depends_on: *backend-dependencies
+    restart: unless-stopped
+
+  verification-service:
+    build:
+      context: .
+      dockerfile: services/verification-service/Dockerfile
+    ports:
+      - "127.0.0.1:4003:4003"
+    environment:
+      <<: *broker-env
+      DATABASE_URL: postgresql://verification_app:${VERIFICATION_DB_PASSWORD:-verification_local}@postgres:5432/verification_db?connect_timeout=2&socket_timeout=3
+      PORT: 4003
+      REDIS_URL: redis://redis:6379
+    healthcheck: *backend-health
+    depends_on:
+      <<: *backend-dependencies
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  mock-providers:
+    build:
+      context: .
+      dockerfile: services/mock-providers/Dockerfile
+    ports:
+      - "127.0.0.1:4004:4004"
+    environment:
+      MOCK_WEBHOOK_SECRET: ${MOCK_WEBHOOK_SECRET:-skillpass_mock_webhook}
+      PORT: 4004
+    healthcheck: *backend-health
+    restart: unless-stopped
+
+  client:
+    build:
+      context: .
+      dockerfile: client/Dockerfile
+    ports:
+      - "127.0.0.1:5173:5173"
+
+volumes:
+  postgres-data:
+  redis-data:
+  rabbitmq-data:
