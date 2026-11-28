@@ -1,67 +1,117 @@
-# SkillPass
+# Requirements Note
 
-SkillPass provides certificate approval, PDF issuance and delivery, public and partner verification, and a React workspace for each demo role.
+SkillPass is a certificate approval, issuance and verification system. The brief left several rules open. This repository makes the following choices.
 
-```sh
-docker compose up --build -d
+- **Which rules apply.** An upload pins the latest course rule version. A returned batch can replace its roster and restart review, while its original rule version and the audit history stay attached. Attendance and marks run from 0 to 100 with up to two decimal places. Missing practical marks fail qualification when practicals are required.
+- **Who can approve.** District review requires two distinct actors and two distinct represented officer seats in the centre's district. Batches with at least 50 candidates also need quality review. State approval closes the ordinary review path. A state override requires a reason and an audit entry. The SLA worker tries one eligible reassignment per stage, then escalates an overdue district or quality review to state.
+- **What is issued.** Approval sends only qualified candidates, including recorded overrides. Each batch and candidate can have one original. Each candidate and course can have one active certificate across batches. A correction creates a new PDF and certificate number linked to its predecessor.
+- **What immediate verification means.** State revocation returns HTTP 202 after committing the command. The employer sees `REVOKED` once Verification consumes it. A database revision prevents a stale Redis hit from restoring `VALID` after that commit.
+- **How quotas and delivery work.** The partner limit counts requests in a rolling minute. One bulk request can carry up to 1,000 numbers. Issuance tries WhatsApp, then SMS after exhaustion. Each channel gets an initial attempt and three retries. Demo rosters provide email addresses, which the mock providers accept as recipients.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Browser["React/Vite browser workspace · 5173"]
+    Partner["Employer / partner portal"]
+    WF["Workflow API & SSE · 4001"]
+    IS["Issuance API & workers · 4002"]
+    VE["Verification API & webhook worker · 4003"]
+    Mock["Mock WhatsApp, SMS & webhooks · 4004"]
+    MQ["RabbitMQ 3 topic exchange · skillpass.events"]
+    Redis[("Redis 7")]
+    PDFs[("/data/certs volume")]
+
+    subgraph PG["PostgreSQL 16 · separate databases and app roles"]
+        WDB[("workflow_db")]
+        IDB[("issuance_db")]
+        VDB[("verification_db")]
+    end
+
+    Browser -->|"Vite proxy / workflow and SSE"| WF
+    Browser -->|"Private PDF downloads"| IS
+    Browser -->|"Public verification"| VE
+    Partner -->|"Single or X-API-Key bulk lookup"| VE
+    WF --> WDB
+    IS --> IDB
+    IS --> PDFs
+    VE --> VDB
+    VE --> Redis
+    WF <-->|"Outbox and certificate facts"| MQ
+    IS <-->|"Approval commands and issuance facts"| MQ
+    VE <-->|"Certificate projection and webhook jobs"| MQ
+    IS -->|"WhatsApp / SMS"| Mock
+    VE -->|"Signed HTTP POST"| Mock
+    VE -->|"Signed HTTP POST for configured partners"| Partner
 ```
 
-The workflow, issuance, verification, and mock-provider services expose `/health` on localhost ports 4001 through 4004, respectively. The client is on 5173 and RabbitMQ management is on 15672. PostgreSQL, Redis, and AMQP stay on the Compose network. Compose uses the local defaults in `.env.example` unless you set overrides in `.env` or the shell. PostgreSQL creates the three databases and their separate owners on the first start of its data volume. Each database service applies its Prisma migrations before serving traffic.
+## Service boundaries
 
-## Mock providers
+| Service | Default port | Owns | Why it is separate |
+| --- | --- | --- | --- |
+| Workflow | 4001 | Accounts and roles, courses and immutable rules, batches, votes, delegations, audit records and the approval outbox | Validation and authorization share one transaction with the decision. Review can continue while downstream work catches up. |
+| Issuance | 4002 | Certificates, replacement links, PDFs, and delivery attempts | PDF rendering, message retries and certificate uniqueness have a different workload and failure profile from the review API. |
+| Verification | 4003 | Immutable certificate event log, public projection, partner keys and lookup records, webhook delivery state, Redis cache and rate counters | Employer reads depend on the verification database. Workflow and Issuance may be stopped while Verification continues to serve previously projected records. |
+| Mock providers | 4004 | In-memory provider behavior and the latest 500 attempts | Test and demo operators can simulate HTTP failures, delays and disconnections without using real recipients or vendors. |
+| Client | 5173 | Browser workspace, public verify form and same-origin API proxy | The UI uses the same APIs as integration tests and refreshes its data from authenticated SSE notifications. |
 
-- `POST /whatsapp/send` and `POST /sms/send` accept JSON with `to` and `message` strings. Success returns HTTP 202 and a receipt ID.
-- `POST /webhook/receive` accepts a JSON object and verifies `X-SkillPass-Signature` against the exact request bytes using `MOCK_WEBHOOK_SECRET`. Send a hex HMAC-SHA256 digest with an optional `sha256=` prefix.
-- `GET /admin/config` reads the current settings. `POST /admin/config` applies a partial update. For example, `{"sms":{"mode":"failure"},"webhook":{"mode":"timeout","timeoutMs":1500}}`.
-- Each provider supports `healthy`, `failure` (HTTP 503), `timeout` (delay then HTTP 504), and `offline` (connection closed). Set `failureRate` between 0 and 1 for intermittent HTTP 503s in healthy mode.
-- `GET /admin/logs` returns the latest 500 provider attempts. Settings and logs live in memory and reset on restart.
+All four backends expose `GET /health`. RabbitMQ management is on 15672. AMQP, Redis and PostgreSQL stay on the Compose network. The certificate volume is private to Issuance in the local stack.
 
-## Tests
+## Event Catalogue
+
+The RabbitMQ topic exchange is `skillpass.events`. All messages carry `eventId`, `eventType`, envelope `version: 1`, `occurredAt`, `correlationId`, `producer` and `payload`. The first routing key equals the event type. Detailed field names, routing, signer behavior and JSON examples are in [Webhooks and events](docs/WEBHOOKS_AND_EVENTS.md).
+
+| Event or job key | Producer | Consumer | Meaning and key payload fields |
+| --- | --- | --- | --- |
+| `batch.status_updated` | Workflow | Workflow SSE | `batchId` and `status`, with optional `stage`, `approvals` or SLA `reason`. |
+| `batch.approved` | Workflow | Issuance, Workflow SSE | Final approval with centre, batch, course, pinned rule version and qualified candidate list. |
+| `certificate.revoked` | Workflow | Issuance, Verification, Workflow SSE | Revocation command with certificate number, candidate and batch IDs, reason, actor and `revokedAt`. Verification projects the result and schedules partner notifications. |
+| `certificate.correction_approved` | Workflow | Issuance, Workflow SSE | Approval to replace the old certificate, with `correctionId`, `correctedName`, actor and candidate/batch IDs. |
+| `certificate.issued` | Issuance | Verification, Workflow projection and SSE | Certificate number, masked candidate name, course and rule version, PDF hash and issuance time. |
+| `certificate.replaced` | Issuance | Verification, Workflow projection and SSE | Issued-certificate fields for the new certificate plus `replacesCertNumber` for the old one. |
+| `delivery.status_updated` | Issuance | Workflow SSE | Certificate and recipient identifiers, channel, attempt, outcome and retry/fallback flags. |
+| `issuance.generate_cert` | Issuance | Issuance PDF worker | One job for each selected candidate, with course, candidate and rule version data plus `approvedAt`. |
+| `issuance.deliver_cert` | Issuance | Issuance delivery worker | Certificate number, channel and attempt. Used to start WhatsApp or the SMS fallback. |
+| `issuance.deliver_cert.backoff.{0..2}` | Issuance | Issuance delivery worker after TTL | Same delivery payload with the next attempt. Default delays are 1, 2 and 4 seconds. |
+| `verification.partner_webhook` | Verification | Verification webhook worker | `deliveryId`, `attempt` and the notice derived from a revocation or replacement. |
+| `verification.partner_webhook.backoff.{0..6}` | Verification | Verification webhook worker after TTL | Same webhook job with the next attempt. Default delays grow from 1 second to 60 seconds. |
+
+The direct exchanges `skillpass.retry` and `skillpass.redelivery` support retry and parking for unexpected consumer errors. These broker routes do not introduce additional business event types.
+
+## Key technical decisions and trade-offs
+
+| Decision | Benefit | Trade-off |
+| --- | --- | --- |
+| Separate PostgreSQL databases and service roles | Transaction ownership is explicit and public verification can run without calling the other APIs. | Cross-service changes are eventually consistent and need reconciliation and lag monitoring. |
+| Batch row locks, unique voting seats and pinned rule versions | Concurrent reviewers cannot advance the same batch twice. Existing batches keep reproducible decisions. | Review writes for a single batch serialize. A resubmission starts a new voting round and the audit log preserves past decisions. |
+| Transactional outbox, manual acknowledgements and publisher confirms | A committed approval survives broker or worker interruption. Certificate jobs can be replayed. | RabbitMQ and external HTTP delivery remain at-least-once. The consumer must deduplicate by event ID and constrain business identity in PostgreSQL. |
+| Deterministic PDF numbers, atomic local writes and partial unique indexes | Retried jobs preserve certificate identity. One original and one active certificate are enforced across concurrent workers. | A filesystem write and a database commit can fail independently. A crash can leave an unreferenced file, and an existing active certificate suppresses a second issuance for the course. |
+| PostgreSQL verification log and revision-checked Redis cache | Verification can rebuild from event history and avoid stale positive reads after revocation, even across a Redis restart. | Cache hits still read the revision row in PostgreSQL. The global revision can invalidate otherwise reusable results, and the current rebuild takes locks. |
+| Redis sliding window with a per-process memory fallback | Healthy replicas share partner quotas. Requests can proceed during a cache outage. | Memory quotas become local to each process during Redis downtime. |
+| Live SSE as a UI notification | A thin browser client stays current without polling continuously. | SSE has no durable replay. The browser refreshes its API snapshot after reconnecting. |
+
+## Run and verify
+
+Use [SETUP.md](SETUP.md) for a fresh clone, demo accounts and a reproducible verification outage demo. The [OpenAPI document](docs/openapi.yaml) lists the implemented HTTP routes and the [production plan](DEPLOYMENT.md) describes target capacity and operational changes.
 
 ```sh
 npm ci
+docker compose up --build -d
+npm run seed
 npm test
 ```
 
-`npm test` builds the workspace and runs the Vitest suite. Docker must be running. The suite creates a fresh Compose project with separate ports and volumes, seeds it, and removes it after the run. It exercises the full 75-candidate delivery path, duplicate replay, service outages, signed webhook recovery, database and Redis rebuild, and the UI's API proxy and SSE connection.
+Open [SkillPass](http://localhost:5173) to select a demo role. Public verification is available at [localhost:5173/verify](http://localhost:5173/verify).
 
-## Browser workspace
+## AI Usage
 
-Start Compose, run `npm run seed`, and open [http://localhost:5173](http://localhost:5173). The role selector fills in a demo account. Use **Switch role** to sign in as another account, or open [Public verify](http://localhost:5173/verify) without signing in.
+AI assisted with the service design, implementation, integration tests, browser workspace and submission documentation. The work was checked against the repository and executable behavior. TypeScript builds run before `npm test`. The Vitest suite provisions a separate Compose project, seeds real databases, tests the 75-candidate WhatsApp-to-SMS path, replays approval messages, stops upstream services, verifies the webhook HMAC over the captured bytes, and compares rebuilt verification responses. Additional checks exercised Chromium role switching, CSV errors, PDF download, and scanning the embedded QR. These checks establish demo behavior at the tested workload. The production estimates in [DEPLOYMENT.md](DEPLOYMENT.md) still require load testing.
 
-- Training centres upload a CSV, review row errors in the browser, and submit or resubmit batches.
-- District and quality officers review pending batches and schedule leave delegations.
-- State officers publish course rule versions, record overrides, decide final approvals and name corrections, and revoke certificates.
-- Candidates review and download their PDFs and request name corrections.
+## Known Limitations & Next Steps
 
-The earlier `npm run test:compose`, `npm run test:workflow`, and `npm run test:certificates` commands still target the default running demo stack.
-
-## Workflow API
-
-```sh
-npm run seed
-npm run test:workflow
-```
-
-The seed is rerunnable. Demo email addresses use `@skillpass.test` with the local parts `centre`, `district1`, `district2`, `district3`, `quality`, `state`, `candidate1`, and `candidate2`. All use `SkillPass-demo-2026` unless `DEMO_PASSWORD` is configured. The seed registers the verification partner with the SHA-256 hash of `DEMO_PARTNER_API_KEY` and the webhook secret used by the mock receiver.
-
-- `POST /api/auth/login` accepts `email` and `password`. Use the returned `token` as a bearer token. Public `POST /api/auth/register` accepts `name`, `email`, and `password` and provisions candidate accounts. Staff and training centres are provisioned administratively.
-- `POST /api/courses` accepts `{code,name,rules}`. `POST /api/courses/:id/rules` accepts the rules object directly. The fields are `minAttendance`, `minMarks`, `requiresPractical`, and `minPracticalMarks`. New uploads pin the latest version and resubmissions keep the upload's version.
-- `POST /api/batches` accepts JSON `{courseId,rows}`, raw `text/csv` with `?courseId=…`, or multipart with `courseId` and a CSV `file`. The row keys are `candidateEmail,candidateName,attendance,marks,practicalMarks`. Scores run from 0 to 100 with up to two decimals. Missing practical marks fail qualification only when practicals are required. Each upload accepts 1–2,000 rows. Error rows are one-based and `row: 0` identifies upload metadata or the CSV header. A new roster email provisions a candidate profile without login credentials. Existing candidate profiles keep their registered names.
-- Submit a draft with `POST /api/batches/:id/submit`. Use `PUT /api/batches/:id/resubmit` with a replacement roster after a return. Resubmission starts a new review round and prior votes remain in the audit log. Use `GET /api/batches` or `GET /api/batches/:id` to inspect authorized batches.
-- `POST /api/batches/:id/decisions` accepts `{decision,reason?,stage?}`. Pass the displayed stage to guard against stale actions. District decisions require two distinct approving actors and represented seats. State can override a failed evaluation through `POST /api/batches/:id/candidates/:candidateId/override` with `{overrideReason}`.
-- `POST /api/delegations` accepts `{toOfficerId,startsAt,endsAt}`. Use `GET /api/batches?assignedToMe=true` to view your queue. The SLA worker tries one handoff per stage, then escalates the batch to state review. Configure the deadline, SLA check interval, and outbox check interval with `WORKFLOW_SLA_MS`, `WORKFLOW_SLA_POLL_MS`, and `WORKFLOW_OUTBOX_POLL_MS`.
-- `POST /api/certificates/:certNumber/revoke` accepts `{reason}`. `POST /api/corrections` accepts `{certNumber,correctedName,reason}` and `POST /api/corrections/:id/decision` accepts `{decision,reason?}`. Workflow recognizes certificates after receiving issuance or replacement events from RabbitMQ. Those event payloads carry `certNumber`, `candidateId` and `batchId`. A replacement also carries `replacesCertNumber`.
-- `GET /api/events/stream` is a live bearer-authenticated SSE feed. Browsers can use streaming `fetch` with the Authorization header. The feed scopes updates to authorized users and excludes roster and correction details. Use the read API to refresh state after reconnecting. Outbox messages are retried with the same event ID if the broker confirm or database update fails.
-
-## Issuance and verification
-
-- State approval durably schedules one PDF job for each qualifying candidate. Issuance keeps one original per batch and candidate and one active certificate per candidate and course. PDFs persist in the `certificate-data` Docker volume. Each QR opens `/verify/:certNumber` at `PUBLIC_VERIFICATION_URL`.
-- `GET http://localhost:4002/api/certificates/:certNumber/download` accepts a workflow bearer token from the certificate owner or a state officer. Sign in again to obtain a token containing the state role after upgrading from Phase 2.
-- Delivery tries WhatsApp once plus three delayed retries before starting SMS. SMS uses the same retry limit. When an approval event includes a candidate phone, issuance uses it. Demo rosters carry email addresses, which the local mock providers accept as recipients. Provider calls and partner webhooks are at-least-once and carry stable delivery identifiers for deduplication.
-- `GET http://localhost:4003/api/v1/verify/:certNumber` is public and returns masked details and `VALID`, `REVOKED`, `REPLACED`, or `NOT_FOUND`. A missing certificate returns HTTP 404. Replacement responses include `replacedByCertNumber`. The verifier reads its own PostgreSQL database and can continue serving with workflow and issuance stopped.
-- `POST http://localhost:4003/api/v1/verify/bulk` takes `{"certNumbers":["..."]}` and the `X-API-Key` header. Send up to 1,000 numbers. Results follow input order. The limit counts requests per partner over a rolling minute and returns `Retry-After` on HTTP 429. During Redis downtime the limiter uses local process memory.
-- Interested partners receive revocation and replacement webhooks after performing a bulk lookup. The signature covers the exact JSON bytes, including the timestamp, and retries retain the same `X-SkillPass-Event-Id`. Delays grow to one minute and delivery continues until the partner accepts the webhook.
-- `POST http://localhost:4003/api/internal/rebuild` requires `X-Internal-Key` matching `VERIFICATION_INTERNAL_KEY`. Run `npm run rebuild` to call the same operation from Compose. Rebuild replaces the projection from the immutable event log without resending partner webhooks. Cache revisions prevent stale results if Redis is unavailable while a certificate changes.
-
-Run `npm run seed` before `npm run test:certificates`. The certificate suite temporarily stops and restarts local services and changes mock provider modes to exercise recovery.
+- The stack uses a single PostgreSQL container with three logical databases, standalone Redis, a single RabbitMQ node, local certificate storage and demo secrets. Production requires separate failure domains, managed secrets and private object storage.
+- The provider adapter calls the local mock endpoints. Real messaging needs verified phone numbers, vendor provisioning, persistent delivery idempotency, outage budgets and DLQ operations. The mock configuration and logs reset on restart.
+- Partner keys are seeded or provisioned in the database. Add an administrative key rotation workflow, request-cost quotas, abuse controls and strict outbound webhook destination validation before opening access to external portals.
+- Verification's global projection revision and synchronous lookup logging are benchmark targets. Test batch sizes and bursts, then consider partitioned logging, a per-certificate freshness strategy and build-and-swap projection rebuilds.
+- Public registration creates candidate accounts. Administrative provisioning, account lifecycle, staff MFA and partner onboarding need production identity operations.
+- Only the demonstrated workloads were tested. Qualify the production plan with capacity, backup-restore and prolonged failure drills before deploying.

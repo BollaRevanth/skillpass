@@ -1,0 +1,3676 @@
+openapi: "3.0.3"
+info:
+  title: SkillPass API
+  version: "1.0.0"
+  description: "Implemented SkillPass Compose HTTP endpoints. Select the operation’s server for direct calls. Browser requests use /gateway/{service}/api/* on Vite port 5173. The Local mocks tag documents simulation endpoints exposed on localhost for demos. See WEBHOOKS_AND_EVENTS.md for outgoing partner callbacks and event contracts."
+servers:
+  - url: "http://localhost:4003"
+    description: Verification service
+  - url: "http://localhost:4001"
+    description: Workflow service
+  - url: "http://localhost:4002"
+    description: Issuance service
+  - url: "http://localhost:4004"
+    description: Local mock providers
+tags:
+  - name: Public verification
+    description: Anonymous certificate verification.
+  - name: Partner API
+    description: API key authenticated certificate verification.
+  - name: Authentication
+    description: Workflow bearer token issuance.
+  - name: Workflow
+    description: "Courses, batch review, delegation and certificate commands."
+  - name: Private certificates
+    description: Authenticated lists and private PDFs.
+  - name: Operations
+    description: Health and protected operator operations.
+  - name: Local mocks
+    description: Local provider simulators and controls.
+paths:
+  /health:
+    get:
+      tags:
+        - Operations
+      summary: Check a backend service
+      operationId: health
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+        - url: "http://localhost:4002"
+          description: Issuance service
+        - url: "http://localhost:4003"
+          description: Verification service
+        - url: "http://localhost:4004"
+          description: Local mock providers
+      security: []
+      description: Select the server whose health you want. The mock reports liveness only. Verification checks Redis in health even when certificate reads can fall back to PostgreSQL.
+      responses:
+        "200":
+          description: The selected service is healthy.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+              examples:
+                workflow:
+                  value:
+                    service: workflow-service
+                    status: ok
+                    dependencies:
+                      postgres: up
+                      rabbitmq: up
+                issuance:
+                  value:
+                    service: issuance-service
+                    status: ok
+                    dependencies:
+                      postgres: up
+                      rabbitmq: up
+                verification:
+                  value:
+                    service: verification-service
+                    status: ok
+                    dependencies:
+                      postgres: up
+                      rabbitmq: up
+                      redis: up
+                mocks:
+                  value:
+                    service: mock-providers
+                    status: ok
+        "503":
+          description: One or more dependencies are unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+              example:
+                service: verification-service
+                status: unavailable
+                dependencies:
+                  postgres: up
+                  rabbitmq: up
+                  redis: down
+  "/api/v1/verify/{certNumber}":
+    get:
+      tags:
+        - Public verification
+      summary: Verify one certificate
+      description: "Anonymous verification returns masked candidate data, the course rule version and the PDF hash where available. A tombstone may have null metadata. Public responses omit raw candidate names, contact details, marks and private file URLs."
+      operationId: verifyCertificate
+      servers:
+        - url: "http://localhost:4003"
+          description: Verification service
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/CertificateNumber"
+      responses:
+        "200":
+          description: "The certificate is valid, revoked or replaced. For replacement, use replacedByCertNumber to follow the chain."
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: no-store
+              description: Verification responses should not be cached by HTTP intermediaries.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VerificationResult"
+              examples:
+                valid:
+                  value:
+                    certNumber: NSM-2026-E20BC0C7FE0647A8849A98EE236437C0
+                    status: VALID
+                    valid: true
+                    candidateNameMasked: D*** C*** O***
+                    courseName: Office Tools
+                    issuedAt: "2026-11-28T07:09:30.000Z"
+                    revokedAt: null
+                    ruleVersion: 1
+                    sha256Hash: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+                revoked:
+                  value:
+                    certNumber: NSM-2026-E20BC0C7FE0647A8849A98EE236437C0
+                    status: REVOKED
+                    valid: false
+                    candidateNameMasked: D*** C*** O***
+                    courseName: Office Tools
+                    issuedAt: "2026-11-28T07:09:30.000Z"
+                    revokedAt: "2026-11-28T07:15:00.000Z"
+                    ruleVersion: 1
+                    sha256Hash: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+                replaced:
+                  value:
+                    certNumber: NSM-2026-E20BC0C7FE0647A8849A98EE236437C0
+                    status: REPLACED
+                    valid: false
+                    candidateNameMasked: D*** C*** O***
+                    courseName: Office Tools
+                    issuedAt: "2026-11-28T07:09:30.000Z"
+                    revokedAt: null
+                    ruleVersion: 1
+                    sha256Hash: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+                    replacedByCertNumber: NSM-2026-E5E05C869D8D4A609224F4459EFEED88
+        "400":
+          description: The certificate number does not match the accepted syntax.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_CERTIFICATE_NUMBER
+        "404":
+          description: Certificate not found.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: no-store
+              description: Verification responses should not be cached by HTTP intermediaries.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VerificationResult"
+              example:
+                certNumber: DEMO-NOT-FOUND
+                status: NOT_FOUND
+                valid: false
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+  /api/v1/verify/bulk:
+    post:
+      tags:
+        - Partner API
+      summary: "Verify up to 1,000 certificates"
+      description: "A SHA-256 hash identifies the partner. The Redis sliding window counts requests per partner over 60 seconds. The demo partner has 60 requests/minute. During Redis disruption the service uses a per-process memory window. Each distinct input number is logged for the partner, including misses."
+      operationId: bulkVerify
+      servers:
+        - url: "http://localhost:4003"
+          description: Verification service
+      security:
+        - partnerKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BulkInput"
+            example:
+              certNumbers:
+                - NSM-2026-E20BC0C7FE0647A8849A98EE236437C0
+                - DEMO-NOT-FOUND
+      x-rate-limit:
+        scope: partner
+        windowSeconds: 60
+        unit: request
+        demoRequestsPerWindow: 60
+        maxCertificatesPerRequest: 1000
+      responses:
+        "200":
+          description: "One result per input in input order, including NOT_FOUND entries."
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: no-store
+              description: Verification responses should not be cached by HTTP intermediaries.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkResult"
+              example:
+                results:
+                  - certNumber: NSM-2026-E20BC0C7FE0647A8849A98EE236437C0
+                    status: VALID
+                    valid: true
+                    candidateNameMasked: D*** C*** O***
+                    courseName: Office Tools
+                    issuedAt: "2026-11-28T07:09:30.000Z"
+                    revokedAt: null
+                    ruleVersion: 1
+                    sha256Hash: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+                  - certNumber: DEMO-NOT-FOUND
+                    status: NOT_FOUND
+                    valid: false
+        "400":
+          description: "Invalid JSON, invalid certificate syntax, fewer than 1 or more than 1,000 certificate numbers, or unknown request properties. Validation errors may contain an errors array."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_REQUEST
+        "401":
+          description: Missing or unrecognized partner key. Keys longer than 512 characters are rejected.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_API_KEY
+        "413":
+          description: Request body exceeds 160 KiB.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_REQUEST
+        "429":
+          description: The authenticated partner exhausted its rolling request quota.
+          headers:
+            Retry-After:
+              description: "Seconds until the next request can be admitted, rounded up and at least 1."
+              schema:
+                type: integer
+                minimum: 1
+              example: 42
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: RATE_LIMIT_EXCEEDED
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+  /api/internal/rebuild:
+    post:
+      tags:
+        - Operations
+      summary: Rebuild the verification read model
+      description: Operator endpoint. The transaction truncates and reconstructs verification_records in sequence order. It queues no webhooks. The CLI npm run rebuild invokes the same endpoint.
+      operationId: rebuildVerification
+      servers:
+        - url: "http://localhost:4003"
+          description: Verification service
+      security:
+        - internalKey: []
+      responses:
+        "200":
+          description: "Replayed immutable certificate events and attempted to remove verify:* keys. cacheCleared is false when Redis could not be cleared."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RebuildResult"
+              example:
+                replayed: 76
+                revision: "77"
+                cacheCleared: true
+        "401":
+          description: Missing or wrong internal key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_INTERNAL_KEY
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+  /api/auth/login:
+    post:
+      tags:
+        - Authentication
+      summary: Sign in
+      operationId: login
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/CorrelationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginInput"
+            example:
+              email: centre@skillpass.test
+              password: SkillPass-demo-2026
+      responses:
+        "200":
+          description: JWT and authenticated user.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Session"
+              example:
+                token: eyJhbGciOiJIUzI1NiJ9.example.signature
+                user:
+                  id: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+                  name: Demo Training Centre
+                  email: centre@skillpass.test
+                  role: centre
+                  districtId: demo-district
+        "400":
+          description: Invalid route parameter or request input. Malformed JSON can return INVALID_BODY.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_INPUT
+        "401":
+          description: Invalid email or password.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: BAD_CREDENTIALS
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+  /api/auth/register:
+    post:
+      tags:
+        - Authentication
+      summary: Register a candidate
+      description: Public registration provisions candidates. Staff and centres are provisioned separately.
+      operationId: registerCandidate
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/CorrelationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterInput"
+            example:
+              name: New Learner
+              email: learner@example.test
+              password: demo-password-2026
+      responses:
+        "201":
+          description: Candidate account and bearer token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Session"
+              example:
+                token: eyJhbGciOiJIUzI1NiJ9.example.signature
+                user:
+                  id: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+                  email: learner@example.test
+                  name: New Learner
+                  role: candidate
+                  districtId: null
+        "400":
+          description: Invalid route parameter or request input. Malformed JSON can return INVALID_BODY.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_INPUT
+        "409":
+          description: Email is already registered.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: CONFLICT
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+  /api/courses:
+    get:
+      tags:
+        - Workflow
+      summary: List courses and their latest rules
+      operationId: listCourses
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+        - $ref: "#/components/parameters/CorrelationId"
+      responses:
+        "200":
+          description: "Paged courses, each with up to one latest rule version."
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Course"
+              example:
+                - id: "84fb7ec5-5f42-49ee-a85f-cb4c56ed32a8"
+                  code: OFFICE-101
+                  name: Office Tools
+                  ruleVersions:
+                    - id: "7171c801-cd35-4e3c-9caf-88fa139aea34"
+                      courseId: "84fb7ec5-5f42-49ee-a85f-cb4c56ed32a8"
+                      version: 1
+                      rules:
+                        minAttendance: 75
+                        minMarks: 60
+                        requiresPractical: false
+                        minPracticalMarks: null
+                      createdAt: "2026-11-28T07:09:30.000Z"
+        "400":
+          description: Invalid route parameter or request input. Malformed JSON can return INVALID_BODY.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_INPUT
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+    post:
+      tags:
+        - Workflow
+      summary: Create a course and version 1
+      description: Requires state_office.
+      operationId: createCourse
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/CorrelationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CourseInput"
+            example:
+              code: OFFICE-101
+              name: Office Tools
+              rules:
+                minAttendance: 75
+                minMarks: 60
+                requiresPractical: false
+                minPracticalMarks: null
+      responses:
+        "201":
+          description: Created course and rule version.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Course"
+              example:
+                id: "84fb7ec5-5f42-49ee-a85f-cb4c56ed32a8"
+                code: OFFICE-101
+                name: Office Tools
+                ruleVersions:
+                  - id: "7171c801-cd35-4e3c-9caf-88fa139aea34"
+                    courseId: "84fb7ec5-5f42-49ee-a85f-cb4c56ed32a8"
+                    version: 1
+                    rules:
+                      minAttendance: 75
+                      minMarks: 60
+                      requiresPractical: false
+                      minPracticalMarks: null
+                    createdAt: "2026-11-28T07:09:30.000Z"
+        "400":
+          description: Invalid route parameter or request input. Malformed JSON can return INVALID_BODY.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_INPUT
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "403":
+          description: The authenticated role is not allowed to perform this operation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: FORBIDDEN
+        "409":
+          description: Course code already exists.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: CONFLICT
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+  "/api/courses/{id}/rules":
+    post:
+      tags:
+        - Workflow
+      summary: Publish the next course rule version
+      description: Requires state_office. Existing batches keep their pinned rules.
+      operationId: publishRules
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+        - $ref: "#/components/parameters/CorrelationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RuleSet"
+            example:
+              minAttendance: 75
+              minMarks: 80
+              requiresPractical: false
+              minPracticalMarks: null
+      responses:
+        "201":
+          description: New immutable rule version.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RuleVersion"
+              example:
+                id: "7171c801-cd35-4e3c-9caf-88fa139aea34"
+                courseId: "84fb7ec5-5f42-49ee-a85f-cb4c56ed32a8"
+                version: 2
+                rules:
+                  minAttendance: 75
+                  minMarks: 80
+                  requiresPractical: false
+                  minPracticalMarks: null
+                createdAt: "2026-11-28T07:09:30.000Z"
+        "400":
+          description: Invalid route parameter or request input. Malformed JSON can return INVALID_BODY.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_INPUT
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "403":
+          description: The authenticated role is not allowed to perform this operation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: FORBIDDEN
+        "404":
+          description: No course or initial rules were found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: COURSE_NOT_FOUND
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+        "503":
+          description: The database transaction could not complete. Retry the request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: TRANSACTION_RETRY
+  /api/batches:
+    get:
+      tags:
+        - Workflow
+      summary: List batches visible to the caller
+      operationId: listBatches
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+        - name: assignedToMe
+          in: query
+          description: "Limit to the caller’s assignments and actively delegated assignments."
+          schema:
+            type: string
+            enum:
+              - "true"
+              - "false"
+          example: "true"
+        - name: reviewOnly
+          in: query
+          description: "Only district, quality and state review queues."
+          schema:
+            type: string
+            enum:
+              - "true"
+              - "false"
+          example: "true"
+        - $ref: "#/components/parameters/CorrelationId"
+      responses:
+        "200":
+          description: Paged batches ordered newest first. Includes _count.candidates.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Batch"
+              example:
+                - id: "61bbfce1-d92a-45c9-a1a6-da1254ba6df6"
+                  centreId: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+                  courseId: "84fb7ec5-5f42-49ee-a85f-cb4c56ed32a8"
+                  ruleVersionId: "7171c801-cd35-4e3c-9caf-88fa139aea34"
+                  status: draft
+                  slaDeadline: null
+                  assignedOfficerId: null
+                  slaReassignments: 0
+                  createdAt: "2026-11-28T07:09:30.000Z"
+                  updatedAt: "2026-11-28T07:09:30.000Z"
+                  _count:
+                    candidates: 1
+        "400":
+          description: Invalid route parameter or request input. Malformed JSON can return INVALID_BODY.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_INPUT
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+    post:
+      tags:
+        - Workflow
+      summary: Validate a roster and create a draft
+      description: Requires centre. Validates the complete roster and pins the latest rule version before evaluating candidates.
+      operationId: uploadBatch
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: courseId
+          in: query
+          description: Supply the course UUID for POST with raw CSV. For PUT with raw CSV it is optional.
+          schema:
+            type: string
+            format: uuid
+          example: "84fb7ec5-5f42-49ee-a85f-cb4c56ed32a8"
+        - $ref: "#/components/parameters/CorrelationId"
+      requestBody:
+        required: true
+        description: "Accepts 1–2,000 records. CSV header fields are candidateEmail, candidateName, attendance, marks and optional practicalMarks. JSON numbers support up to two decimal places. The normalized email must be unique in the roster. courseId is required in JSON or the multipart form. Use the query parameter with raw CSV."
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BatchUpload"
+            example:
+              courseId: "84fb7ec5-5f42-49ee-a85f-cb4c56ed32a8"
+              rows:
+                - candidateEmail: candidate1@skillpass.test
+                  candidateName: Demo Candidate One
+                  attendance: 95
+                  marks: 90
+                  practicalMarks: null
+          text/csv:
+            schema:
+              type: string
+            example: "candidateEmail,candidateName,attendance,marks,practicalMarks\ncandidate1@skillpass.test,Demo Candidate One,95,90,\n"
+          application/csv:
+            schema:
+              type: string
+            example: "candidateEmail,candidateName,attendance,marks,practicalMarks\ncandidate1@skillpass.test,Demo Candidate One,95,90,\n"
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                courseId:
+                  type: string
+                  format: uuid
+                file:
+                  type: string
+                  format: binary
+              required:
+                - courseId
+                - file
+            encoding:
+              file:
+                contentType: text/csv
+      responses:
+        "201":
+          description: Draft batch with evaluation counts.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Batch"
+              example:
+                id: "61bbfce1-d92a-45c9-a1a6-da1254ba6df6"
+                centreId: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+                courseId: "84fb7ec5-5f42-49ee-a85f-cb4c56ed32a8"
+                ruleVersionId: "7171c801-cd35-4e3c-9caf-88fa139aea34"
+                status: draft
+                slaDeadline: null
+                assignedOfficerId: null
+                slaReassignments: 0
+                createdAt: "2026-11-28T07:09:30.000Z"
+                updatedAt: "2026-11-28T07:09:30.000Z"
+                candidateCount: 1
+                qualifiedCount: 1
+        "400":
+          description: "For roster validation, the body is an array of exact row errors and no batch is saved. Malformed bodies may return an error object."
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: array
+                    items:
+                      $ref: "#/components/schemas/CsvIssue"
+                  - $ref: "#/components/schemas/Error"
+              examples:
+                rows:
+                  value:
+                    - row: 2
+                      field: candidateEmail
+                      reason: Invalid email address
+                    - row: 3
+                      field: attendance
+                      reason: "Too big: expected number to be <=100"
+                invalidBody:
+                  value:
+                    code: INVALID_BODY
+                    message: Invalid request body
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "403":
+          description: The authenticated role is not allowed to perform this operation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: FORBIDDEN
+        "404":
+          description: No course or rules were found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: COURSE_NOT_FOUND
+        "409":
+          description: The centre is missing its district.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: DISTRICT_REQUIRED
+        "413":
+          description: Request body exceeds the 1 MiB limit or the multipart upload exceeds its file limit. Multipart may return LIMIT_FILE_SIZE.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_BODY
+        "415":
+          description: Unsupported encoding or charset.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_BODY
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+        "503":
+          description: The database transaction could not complete. Retry the request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: TRANSACTION_RETRY
+  "/api/batches/{id}":
+    get:
+      tags:
+        - Workflow
+      summary: Read batch status and candidate evaluations
+      operationId: getBatch
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+        - $ref: "#/components/parameters/CorrelationId"
+      responses:
+        "200":
+          description: "Batch, pinned rules, evaluations and authorized review history. Candidates see only their own evaluation and do not receive votes or batch return history."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchDetail"
+        "400":
+          description: Invalid route parameter or request input. Malformed JSON can return INVALID_BODY.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_INPUT
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "404":
+          description: "The batch does not exist or is outside the caller’s scope."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: BATCH_NOT_FOUND
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+  "/api/batches/{id}/submit":
+    post:
+      tags:
+        - Workflow
+      summary: Submit a draft for district review
+      description: Requires the owning centre. No request body.
+      operationId: submitBatch
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+        - $ref: "#/components/parameters/CorrelationId"
+      responses:
+        "200":
+          description: Batch in district_review with an SLA deadline.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Batch"
+              example:
+                id: "61bbfce1-d92a-45c9-a1a6-da1254ba6df6"
+                centreId: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+                courseId: "84fb7ec5-5f42-49ee-a85f-cb4c56ed32a8"
+                ruleVersionId: "7171c801-cd35-4e3c-9caf-88fa139aea34"
+                status: district_review
+                slaDeadline: "2026-11-28T07:14:30.000Z"
+                assignedOfficerId: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+                slaReassignments: 0
+                createdAt: "2026-11-28T07:09:30.000Z"
+                updatedAt: "2026-11-28T07:09:30.000Z"
+        "400":
+          description: Invalid route parameter or request input. Malformed JSON can return INVALID_BODY.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_INPUT
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "403":
+          description: The authenticated role is not allowed to perform this operation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: FORBIDDEN
+        "404":
+          description: "The batch does not exist or is outside the caller’s scope."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: BATCH_NOT_FOUND
+        "409":
+          description: Only drafts may be submitted. DISTRICT_REQUIRED can indicate a centre without a district.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_STAGE
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+        "503":
+          description: The database transaction could not complete. Retry the request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: TRANSACTION_RETRY
+  "/api/batches/{id}/resubmit":
+    put:
+      tags:
+        - Workflow
+      summary: Replace a returned roster and restart district review
+      description: Requires the owning centre. Previous decisions are retained in the audit trail.
+      operationId: resubmitBatch
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+        - name: courseId
+          in: query
+          description: Supply the course UUID for POST with raw CSV. For PUT with raw CSV it is optional.
+          schema:
+            type: string
+            format: uuid
+          example: "84fb7ec5-5f42-49ee-a85f-cb4c56ed32a8"
+        - $ref: "#/components/parameters/CorrelationId"
+      requestBody:
+        required: true
+        description: "Accepts 1–2,000 records. CSV header fields are candidateEmail, candidateName, attendance, marks and optional practicalMarks. JSON numbers support up to two decimal places. The normalized email must be unique in the roster. courseId is optional. If provided it must match the pinned course. Use the query parameter with raw CSV."
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BatchResubmit"
+            example:
+              rows:
+                - candidateEmail: candidate1@skillpass.test
+                  candidateName: Demo Candidate One
+                  attendance: 95
+                  marks: 90
+                  practicalMarks: null
+          text/csv:
+            schema:
+              type: string
+            example: "candidateEmail,candidateName,attendance,marks,practicalMarks\ncandidate1@skillpass.test,Demo Candidate One,95,90,\n"
+          application/csv:
+            schema:
+              type: string
+            example: "candidateEmail,candidateName,attendance,marks,practicalMarks\ncandidate1@skillpass.test,Demo Candidate One,95,90,\n"
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                courseId:
+                  type: string
+                  format: uuid
+                file:
+                  type: string
+                  format: binary
+              required:
+                - file
+            encoding:
+              file:
+                contentType: text/csv
+      responses:
+        "200":
+          description: Reevaluated batch with fresh counts and its original rule version.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Batch"
+              example:
+                id: "61bbfce1-d92a-45c9-a1a6-da1254ba6df6"
+                centreId: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+                courseId: "84fb7ec5-5f42-49ee-a85f-cb4c56ed32a8"
+                ruleVersionId: "7171c801-cd35-4e3c-9caf-88fa139aea34"
+                status: district_review
+                slaDeadline: "2026-11-28T07:14:30.000Z"
+                assignedOfficerId: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+                slaReassignments: 0
+                createdAt: "2026-11-28T07:09:30.000Z"
+                updatedAt: "2026-11-28T07:09:30.000Z"
+                candidateCount: 1
+                qualifiedCount: 1
+        "400":
+          description: "For roster validation, the body is an array of exact row errors and no batch is saved. Malformed bodies may return an error object."
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: array
+                    items:
+                      $ref: "#/components/schemas/CsvIssue"
+                  - $ref: "#/components/schemas/Error"
+              examples:
+                rows:
+                  value:
+                    - row: 2
+                      field: candidateEmail
+                      reason: Invalid email address
+                    - row: 3
+                      field: attendance
+                      reason: "Too big: expected number to be <=100"
+                invalidBody:
+                  value:
+                    code: INVALID_BODY
+                    message: Invalid request body
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "403":
+          description: The authenticated role is not allowed to perform this operation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: FORBIDDEN
+        "404":
+          description: "The batch does not exist or is outside the caller’s scope."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: BATCH_NOT_FOUND
+        "409":
+          description: Only returned batches can be resubmitted. COURSE_LOCKED prevents changing the pinned course. DISTRICT_REQUIRED indicates a centre without a district.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_STAGE
+        "413":
+          description: Request body exceeds the 1 MiB limit or the multipart upload exceeds its file limit. Multipart may return LIMIT_FILE_SIZE.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_BODY
+        "415":
+          description: Unsupported encoding or charset.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_BODY
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+        "503":
+          description: The database transaction could not complete. Retry the request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: TRANSACTION_RETRY
+  "/api/batches/{id}/decisions":
+    post:
+      tags:
+        - Workflow
+      summary: "Record an approval, return or rejection"
+      description: "Requires a district, quality or state officer authorized for the stage through their seat or an active delegation. Returns and rejections require a reason."
+      operationId: decideBatch
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+        - $ref: "#/components/parameters/CorrelationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DecisionInput"
+            example:
+              decision: return
+              stage: district_review
+              reason: Correct candidate attendance figures.
+      responses:
+        "200":
+          description: Batch after the decision. The first district approval keeps it in district_review.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Batch"
+              example:
+                id: "61bbfce1-d92a-45c9-a1a6-da1254ba6df6"
+                centreId: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+                courseId: "84fb7ec5-5f42-49ee-a85f-cb4c56ed32a8"
+                ruleVersionId: "7171c801-cd35-4e3c-9caf-88fa139aea34"
+                status: district_review
+                slaDeadline: "2026-11-28T07:14:30.000Z"
+                assignedOfficerId: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+                slaReassignments: 0
+                createdAt: "2026-11-28T07:09:30.000Z"
+                updatedAt: "2026-11-28T07:09:30.000Z"
+        "400":
+          description: Invalid route parameter or request input. Malformed JSON can return INVALID_BODY.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_INPUT
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "403":
+          description: Actor has no active authority for the current stage. An unauthorized account role returns FORBIDDEN.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: STAGE_FORBIDDEN
+        "404":
+          description: "The batch does not exist or is outside the caller’s scope."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: BATCH_NOT_FOUND
+        "409":
+          description: The officer or represented seat has already voted. A moved or mismatched stage returns STAGE_CHANGED.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: DUPLICATE_DECISION
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+        "503":
+          description: The database transaction could not complete. Retry the request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: TRANSACTION_RETRY
+  "/api/batches/{id}/candidates/{candidateId}/override":
+    post:
+      tags:
+        - Workflow
+      summary: Record a state qualification override
+      description: Requires state_office and a batch in state_review.
+      operationId: overrideQualification
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+        - $ref: "#/components/parameters/CandidateId"
+        - $ref: "#/components/parameters/CorrelationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OverrideInput"
+            example:
+              overrideReason: Equivalent assessment evidence reviewed.
+      responses:
+        "200":
+          description: "Candidate with qualified=true, overrideFlag=true, and overriddenBy recorded. The original evaluation is retained."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchCandidate"
+        "400":
+          description: Invalid route parameter or request input. Malformed JSON can return INVALID_BODY.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_INPUT
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "403":
+          description: The authenticated role is not allowed to perform this operation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: FORBIDDEN
+        "404":
+          description: Candidate is absent from the batch. An unavailable batch returns BATCH_NOT_FOUND.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: CANDIDATE_NOT_FOUND
+        "409":
+          description: Candidate is already qualified or has no failed evaluation. An invalid batch stage returns INVALID_STAGE.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: OVERRIDE_CONFLICT
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+        "503":
+          description: The database transaction could not complete. Retry the request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: TRANSACTION_RETRY
+  /api/delegations:
+    get:
+      tags:
+        - Workflow
+      summary: List delegations involving the caller
+      description: Requires an officer role.
+      operationId: listDelegations
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/CorrelationId"
+      responses:
+        "200":
+          description: Up to 100 inbound and outbound delegations.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Delegation"
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "403":
+          description: The authenticated role is not allowed to perform this operation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: FORBIDDEN
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+    post:
+      tags:
+        - Workflow
+      summary: Delegate a review seat for a time window
+      operationId: createDelegation
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/CorrelationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DelegationInput"
+            example:
+              toOfficerId: "84fb7ec5-5f42-49ee-a85f-cb4c56ed32a8"
+              startsAt: "2026-11-28T07:09:30.000Z"
+              endsAt: "2026-11-29T07:09:30.000Z"
+      responses:
+        "201":
+          description: Created delegation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Delegation"
+              example:
+                id: "61bbfce1-d92a-45c9-a1a6-da1254ba6df6"
+                fromOfficerId: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+                toOfficerId: "84fb7ec5-5f42-49ee-a85f-cb4c56ed32a8"
+                startsAt: "2026-11-28T07:09:30.000Z"
+                endsAt: "2026-11-29T07:09:30.000Z"
+                active: true
+        "400":
+          description: End must be after start and in the future. INVALID_DELEGATE rejects an ineligible colleague or self-delegation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_PERIOD
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "403":
+          description: District delegation is outside the permitted district. A non-officer role returns FORBIDDEN.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_DISTRICT
+        "409":
+          description: An active delegation already overlaps this period.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: OVERLAPPING_DELEGATION
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+        "503":
+          description: The database transaction could not complete. Retry the request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: TRANSACTION_RETRY
+  /api/delegations/officers:
+    get:
+      tags:
+        - Workflow
+      summary: List officer choices for delegation
+      operationId: listOfficers
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/CorrelationId"
+      responses:
+        "200":
+          description: "Up to 100 officer choices, excluding the caller. District scope applies."
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Officer"
+              example:
+                - id: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+                  name: District Officer Two
+                  role: district_officer
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "403":
+          description: The authenticated role is not allowed to perform this operation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: FORBIDDEN
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+  "/api/certificates/{certNumber}/revoke":
+    post:
+      tags:
+        - Workflow
+      summary: Request certificate revocation
+      description: Requires state_office.
+      operationId: revokeCertificate
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/CertificateNumber"
+        - $ref: "#/components/parameters/CorrelationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeInput"
+            example:
+              reason: Duplicate credential revoked after review.
+      responses:
+        "202":
+          description: Revocation command committed to the workflow outbox. Verification becomes REVOKED after projection.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevocationAccepted"
+              example:
+                certNumber: NSM-2026-E20BC0C7FE0647A8849A98EE236437C0
+                status: revocation_requested
+                eventId: "61bbfce1-d92a-45c9-a1a6-da1254ba6df6"
+        "400":
+          description: Invalid route parameter or request input. Malformed JSON can return INVALID_BODY.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_INPUT
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "403":
+          description: The authenticated role is not allowed to perform this operation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: FORBIDDEN
+        "404":
+          description: Unknown certificate in the workflow read model.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: CERTIFICATE_NOT_FOUND
+        "409":
+          description: The certificate is no longer active.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: CERTIFICATE_INACTIVE
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+        "503":
+          description: The database transaction could not complete. Retry the request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: TRANSACTION_RETRY
+  /api/corrections:
+    get:
+      tags:
+        - Workflow
+      summary: List name correction requests
+      operationId: listCorrections
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+        - $ref: "#/components/parameters/CorrelationId"
+      responses:
+        "200":
+          description: Candidates see their own requests. State office sees all requests.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Correction"
+              example:
+                - id: "61bbfce1-d92a-45c9-a1a6-da1254ba6df6"
+                  certNumber: NSM-2026-E20BC0C7FE0647A8849A98EE236437C0
+                  candidateId: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+                  correctedName: Demo Candidate
+                  reason: Corrected spelling
+                  status: pending
+                  decisionReason: null
+                  decidedBy: null
+                  decidedAt: null
+                  createdAt: "2026-11-28T07:09:30.000Z"
+        "400":
+          description: Invalid route parameter or request input. Malformed JSON can return INVALID_BODY.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_INPUT
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "403":
+          description: The authenticated role is not allowed to perform this operation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: FORBIDDEN
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+    post:
+      tags:
+        - Workflow
+      summary: Request a correction to a certificate name
+      description: Requires the candidate who owns the certificate.
+      operationId: requestCorrection
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/CorrelationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CorrectionInput"
+            example:
+              certNumber: NSM-2026-E20BC0C7FE0647A8849A98EE236437C0
+              correctedName: Demo Candidate
+              reason: Corrected spelling
+      responses:
+        "201":
+          description: Created pending request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Correction"
+              example:
+                id: "61bbfce1-d92a-45c9-a1a6-da1254ba6df6"
+                certNumber: NSM-2026-E20BC0C7FE0647A8849A98EE236437C0
+                candidateId: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+                correctedName: Demo Candidate
+                reason: Corrected spelling
+                status: pending
+                decisionReason: null
+                decidedBy: null
+                decidedAt: null
+                createdAt: "2026-11-28T07:09:30.000Z"
+        "400":
+          description: Invalid route parameter or request input. Malformed JSON can return INVALID_BODY.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_INPUT
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "403":
+          description: The authenticated role is not allowed to perform this operation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: FORBIDDEN
+        "404":
+          description: The certificate is unknown or not owned by the candidate.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: CERTIFICATE_NOT_FOUND
+        "409":
+          description: An existing pending or approved request blocks this request. An inactive certificate yields CERTIFICATE_INACTIVE.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: CORRECTION_EXISTS
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+        "503":
+          description: The database transaction could not complete. Retry the request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: TRANSACTION_RETRY
+  "/api/corrections/{id}/decision":
+    post:
+      tags:
+        - Workflow
+      summary: Approve or reject a name correction
+      description: Requires state_office. Enter a reason for rejection.
+      operationId: decideCorrection
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+        - $ref: "#/components/parameters/CorrelationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CorrectionDecision"
+            example:
+              decision: reject
+              reason: Supporting document is missing.
+      responses:
+        "200":
+          description: Decided request. Approval schedules a replacement.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Correction"
+              example:
+                id: "61bbfce1-d92a-45c9-a1a6-da1254ba6df6"
+                certNumber: NSM-2026-E20BC0C7FE0647A8849A98EE236437C0
+                candidateId: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+                correctedName: Demo Candidate
+                reason: Corrected spelling
+                status: approved
+                decisionReason: null
+                decidedBy: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+                decidedAt: "2026-11-28T07:09:30.000Z"
+                createdAt: "2026-11-28T07:09:30.000Z"
+        "400":
+          description: Invalid route parameter or request input. Malformed JSON can return INVALID_BODY.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_INPUT
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "403":
+          description: The authenticated role is not allowed to perform this operation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: FORBIDDEN
+        "404":
+          description: The correction does not exist.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: CORRECTION_NOT_FOUND
+        "409":
+          description: This request is already decided. Approval on an inactive certificate returns CERTIFICATE_INACTIVE.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: CORRECTION_DECIDED
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+        "503":
+          description: The database transaction could not complete. Retry the request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: TRANSACTION_RETRY
+  /api/events/stream:
+    get:
+      tags:
+        - Workflow
+      summary: Stream live workflow updates
+      description: Bearer-authenticated SSE. Connect using a streaming fetch client that forwards Authorization. Refresh the read API after reconnecting.
+      operationId: subscribeToEvents
+      servers:
+        - url: "http://localhost:4001"
+          description: Workflow service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/CorrelationId"
+      responses:
+        "200":
+          description: SSE ready event followed by authorized updates and periodic keep-alive comments.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: "event: ready\\ndata: {}\\n\\nid: 7901edec-9d9e-490e-bcc6-524e840cd8f5\\nevent: batch.status_updated\\ndata: {\"eventId\":\"7901edec-9d9e-490e-bcc6-524e840cd8f5\",\"eventType\":\"batch.status_updated\",\"correlationId\":\"review-a\",\"occurredAt\":\"2026-11-28T07:09:30.000Z\",\"payload\":{\"batchId\":\"61bbfce1-d92a-45c9-a1a6-da1254ba6df6\",\"status\":\"district_review\"}}\n\n"
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+  /api/certificates:
+    get:
+      tags:
+        - Private certificates
+      summary: List downloadable certificates
+      operationId: listCertificates
+      servers:
+        - url: "http://localhost:4002"
+          description: Issuance service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Candidates see their own certificates. State office can list all certificates.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: "private, no-store"
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/DownloadableCertificate"
+              example:
+                - certNumber: NSM-2026-E20BC0C7FE0647A8849A98EE236437C0
+                  candidateName: Demo Candidate One
+                  courseName: Office Tools
+                  status: active
+                  issuedAt: "2026-11-28T07:09:30.000Z"
+                  ruleVersion: 1
+                  replacesCertNumber: null
+                  replacedByCertNumber: null
+        "400":
+          description: Invalid limit or offset.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_PAGE
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "403":
+          description: The authenticated role is not allowed to perform this operation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: FORBIDDEN
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+  "/api/certificates/{certNumber}/download":
+    get:
+      tags:
+        - Private certificates
+      summary: Download a private certificate PDF
+      description: "Requires a workflow JWT belonging to the candidate who owns the certificate, or a state_office token."
+      operationId: downloadCertificate
+      servers:
+        - url: "http://localhost:4002"
+          description: Issuance service
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/CertificateNumber"
+      responses:
+        "200":
+          description: Binary PDF attachment.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: "private, no-store"
+            Content-Disposition:
+              schema:
+                type: string
+              example: "attachment; filename=\"NSM-2026-E20BC0C7FE0647A8849A98EE236437C0.pdf\""
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: Invalid certificate number.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_CERTIFICATE_NUMBER
+        "401":
+          description: "Missing, invalid or expired bearer token."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INVALID_TOKEN
+        "403":
+          description: The authenticated role is not allowed to perform this operation.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: FORBIDDEN
+        "404":
+          description: Certificate does not exist. A missing or mismatched PDF path yields PDF_NOT_FOUND.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: CERTIFICATE_NOT_FOUND
+        "500":
+          description: Unhandled server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: INTERNAL_ERROR
+  /whatsapp/send:
+    post:
+      tags:
+        - Local mocks
+      summary: Send a mock WhatsApp message
+      description: "The admin configuration can force failure, delay responses or close the connection without an HTTP response in offline mode."
+      operationId: mockWhatsApp
+      servers:
+        - url: "http://localhost:4004"
+          description: Local mock providers
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProviderMessage"
+            example:
+              to: candidate1@skillpass.test
+              message: "Your SkillPass certificate is ready: NSM-2026-E20BC0C7FE0647A8849A98EE236437C0"
+      responses:
+        "202":
+          description: Mock accepted the call.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Receipt"
+              example:
+                accepted: true
+                receiptId: "61bbfce1-d92a-45c9-a1a6-da1254ba6df6"
+        "400":
+          description: Invalid or malformed mock request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MockError"
+              example:
+                error: Invalid request body
+        "413":
+          description: Request body exceeds the 64 KiB limit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MockError"
+              example:
+                error: Invalid request body
+        "503":
+          description: Failure mode or random simulated failure.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MockError"
+              example:
+                error: Simulated provider failure
+        "504":
+          description: Configured timeout elapsed. A client may time out first.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MockError"
+              example:
+                error: Simulated provider timeout
+  /sms/send:
+    post:
+      tags:
+        - Local mocks
+      summary: Send a mock SMS message
+      description: "The admin configuration can force failure, delay responses or close the connection without an HTTP response in offline mode."
+      operationId: mockSms
+      servers:
+        - url: "http://localhost:4004"
+          description: Local mock providers
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProviderMessage"
+            example:
+              to: candidate1@skillpass.test
+              message: "Your SkillPass certificate is ready: NSM-2026-E20BC0C7FE0647A8849A98EE236437C0"
+      responses:
+        "202":
+          description: Mock accepted the call.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Receipt"
+              example:
+                accepted: true
+                receiptId: "61bbfce1-d92a-45c9-a1a6-da1254ba6df6"
+        "400":
+          description: Invalid or malformed mock request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MockError"
+              example:
+                error: Invalid request body
+        "413":
+          description: Request body exceeds the 64 KiB limit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MockError"
+              example:
+                error: Invalid request body
+        "503":
+          description: Failure mode or random simulated failure.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MockError"
+              example:
+                error: Simulated provider failure
+        "504":
+          description: Configured timeout elapsed. A client may time out first.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MockError"
+              example:
+                error: Simulated provider timeout
+  /webhook/receive:
+    post:
+      tags:
+        - Local mocks
+      summary: Receive a signed mock partner webhook
+      description: "Verifies the exact uncompressed UTF-8 request body using MOCK_WEBHOOK_SECRET. The admin configuration can force failure, delay responses or close the connection without an HTTP response in offline mode."
+      operationId: mockWebhook
+      servers:
+        - url: "http://localhost:4004"
+          description: Local mock providers
+      security:
+        - mockWebhookSignature: []
+      parameters:
+        - name: X-SkillPass-Timestamp
+          in: header
+          description: Optional in the mock. The real sender includes a Unix-seconds string.
+          schema:
+            type: string
+          example: "1795849810"
+        - name: X-SkillPass-Event-Id
+          in: header
+          description: Optional in the mock. The real sender includes the originating event UUID.
+          schema:
+            type: string
+          example: "61bbfce1-d92a-45c9-a1a6-da1254ba6df6"
+        - $ref: "#/components/parameters/CorrelationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+            example:
+              eventId: "61bbfce1-d92a-45c9-a1a6-da1254ba6df6"
+              eventType: certificate.revoked
+              certNumber: NSM-2026-E20BC0C7FE0647A8849A98EE236437C0
+              occurredAt: "2026-11-28T07:09:30.000Z"
+              timestamp: "1795849810"
+      responses:
+        "202":
+          description: Mock accepted the call.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Receipt"
+              example:
+                accepted: true
+                receiptId: "61bbfce1-d92a-45c9-a1a6-da1254ba6df6"
+        "400":
+          description: Invalid or malformed mock request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MockError"
+              example:
+                error: Invalid request body
+        "401":
+          description: No valid HMAC signature was supplied.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MockError"
+              example:
+                error: Invalid webhook signature
+        "413":
+          description: Request body exceeds the 64 KiB limit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MockError"
+              example:
+                error: Invalid request body
+        "415":
+          description: Compressed raw bodies are unsupported.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MockError"
+              example:
+                error: Invalid request body
+        "503":
+          description: Failure mode or random simulated failure.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MockError"
+              example:
+                error: Simulated provider failure
+        "504":
+          description: Configured timeout elapsed. A client may time out first.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MockError"
+              example:
+                error: Simulated provider timeout
+  /admin/config:
+    get:
+      tags:
+        - Local mocks
+      summary: Read mock provider configuration
+      operationId: getMockConfiguration
+      servers:
+        - url: "http://localhost:4004"
+          description: Local mock providers
+      security: []
+      responses:
+        "200":
+          description: Current in-memory configuration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderConfig"
+              example:
+                whatsapp:
+                  mode: healthy
+                  timeoutMs: 5000
+                  failureRate: 0
+                sms:
+                  mode: healthy
+                  timeoutMs: 5000
+                  failureRate: 0
+                webhook:
+                  mode: healthy
+                  timeoutMs: 5000
+                  failureRate: 0
+    post:
+      tags:
+        - Local mocks
+      summary: Change one or more mock provider settings
+      operationId: patchMockConfiguration
+      servers:
+        - url: "http://localhost:4004"
+          description: Local mock providers
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProviderPatch"
+            example:
+              whatsapp:
+                mode: failure
+              webhook:
+                mode: timeout
+                timeoutMs: 1500
+      responses:
+        "200":
+          description: Updated configuration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderConfig"
+              example:
+                whatsapp:
+                  mode: failure
+                  timeoutMs: 5000
+                  failureRate: 0
+                sms:
+                  mode: healthy
+                  timeoutMs: 5000
+                  failureRate: 0
+                webhook:
+                  mode: healthy
+                  timeoutMs: 5000
+                  failureRate: 0
+        "400":
+          description: Invalid configuration.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MockError"
+              example:
+                error: Invalid provider configuration
+        "413":
+          description: Request body exceeds the 64 KiB limit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MockError"
+              example:
+                error: Invalid request body
+  /admin/logs:
+    get:
+      tags:
+        - Local mocks
+      summary: Read the latest mock provider attempts
+      operationId: getMockLogs
+      servers:
+        - url: "http://localhost:4004"
+          description: Local mock providers
+      security: []
+      responses:
+        "200":
+          description: Up to 500 in-memory entries. Accepted signed requests may include the raw body and captured signature headers.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderLogs"
+              example:
+                logs:
+                  - provider: sms
+                    receivedAt: "2026-11-28T07:09:30.000Z"
+                    correlationId: demo-review-4
+                    outcome: accepted
+                    payload:
+                      to: candidate1@skillpass.test
+                      message: Certificate is ready
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    partnerKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    internalKey:
+      type: apiKey
+      in: header
+      name: X-Internal-Key
+    mockWebhookSignature:
+      type: apiKey
+      in: header
+      name: X-SkillPass-Signature
+      description: "HMAC-SHA256 hex signature, with optional literal sha256= prefix."
+  parameters:
+    ResourceId:
+      name: id
+      in: path
+      required: true
+      description: Resource UUID.
+      schema:
+        type: string
+        format: uuid
+      example: "61bbfce1-d92a-45c9-a1a6-da1254ba6df6"
+    CandidateId:
+      name: candidateId
+      in: path
+      required: true
+      description: Candidate user UUID.
+      schema:
+        type: string
+        format: uuid
+      example: "7f74e40f-8287-4ec7-889f-9cba4e63251a"
+    CertificateNumber:
+      name: certNumber
+      in: path
+      required: true
+      description: Case-sensitive certificate number.
+      schema:
+        type: string
+        pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        maxLength: 128
+      example: NSM-2026-E20BC0C7FE0647A8849A98EE236437C0
+    Limit:
+      name: limit
+      in: query
+      description: Maximum number of results.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+      example: 50
+    Offset:
+      name: offset
+      in: query
+      description: Number of rows to skip.
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 10000
+        default: 0
+      example: 0
+    CorrelationId:
+      name: X-Correlation-Id
+      in: header
+      description: Optional correlation ID. Workflow echoes a valid value or creates one.
+      schema:
+        type: string
+        pattern: "^[A-Za-z0-9._:-]{1,128}$"
+      example: demo-review-4
+  schemas:
+    Error:
+      type: object
+      required:
+        - code
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        details:
+          description: "Optional workflow validation detail, typically an array of field and reason pairs."
+        errors:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            description: Zod issue details on bulk validation errors.
+    MockError:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: string
+      additionalProperties: false
+    Health:
+      type: object
+      required:
+        - service
+        - status
+      properties:
+        service:
+          type: string
+          enum:
+            - workflow-service
+            - issuance-service
+            - verification-service
+            - mock-providers
+        status:
+          type: string
+          enum:
+            - ok
+            - unavailable
+        dependencies:
+          type: object
+          additionalProperties:
+            type: string
+            enum:
+              - up
+              - down
+          description: "postgres and rabbitmq for database services, with redis also checked by verification. Omitted by mock-providers."
+    Role:
+      type: string
+      enum:
+        - centre
+        - district_officer
+        - quality_officer
+        - state_office
+        - candidate
+    User:
+      type: object
+      required:
+        - id
+        - name
+        - email
+        - role
+        - districtId
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 160
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        role:
+          $ref: "#/components/schemas/Role"
+        districtId:
+          type: string
+          nullable: true
+    Session:
+      type: object
+      required:
+        - token
+        - user
+      properties:
+        token:
+          type: string
+          description: Workflow HS256 token with issuer skillpass-workflow and audience skillpass. Expires in one hour.
+        user:
+          $ref: "#/components/schemas/User"
+      additionalProperties: false
+    LoginInput:
+      type: object
+      required:
+        - email
+        - password
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        password:
+          type: string
+          format: password
+          minLength: 1
+          maxLength: 128
+      additionalProperties: false
+    RegisterInput:
+      type: object
+      required:
+        - name
+        - email
+        - password
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 160
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        password:
+          type: string
+          format: password
+          minLength: 10
+          maxLength: 128
+        role:
+          type: string
+          enum:
+            - candidate
+      additionalProperties: false
+    RuleSet:
+      type: object
+      required:
+        - minAttendance
+        - minMarks
+        - requiresPractical
+      properties:
+        minAttendance:
+          type: number
+          minimum: 0
+          maximum: 100
+          multipleOf: 0.01
+        minMarks:
+          type: number
+          minimum: 0
+          maximum: 100
+          multipleOf: 0.01
+        requiresPractical:
+          type: boolean
+        minPracticalMarks:
+          type: number
+          minimum: 0
+          maximum: 100
+          multipleOf: 0.01
+          nullable: true
+      additionalProperties: false
+      description: Set minPracticalMarks to a number when requiresPractical is true. Otherwise it may be omitted or null.
+    RuleVersion:
+      type: object
+      required:
+        - id
+        - courseId
+        - version
+        - rules
+      properties:
+        id:
+          type: string
+          format: uuid
+        courseId:
+          type: string
+          format: uuid
+        version:
+          type: integer
+          minimum: 1
+        rules:
+          $ref: "#/components/schemas/RuleSet"
+        createdAt:
+          type: string
+          format: date-time
+    CourseInput:
+      type: object
+      required:
+        - code
+        - name
+        - rules
+      properties:
+        code:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Trimmed and converted to uppercase.
+        name:
+          type: string
+          minLength: 1
+          maxLength: 160
+        rules:
+          $ref: "#/components/schemas/RuleSet"
+      additionalProperties: false
+    Course:
+      type: object
+      required:
+        - id
+        - code
+        - name
+        - ruleVersions
+      properties:
+        id:
+          type: string
+          format: uuid
+        code:
+          type: string
+        name:
+          type: string
+          minLength: 1
+          maxLength: 160
+        ruleVersions:
+          type: array
+          items:
+            $ref: "#/components/schemas/RuleVersion"
+    BatchStatus:
+      type: string
+      enum:
+        - draft
+        - submitted
+        - district_review
+        - quality_review
+        - state_review
+        - returned
+        - rejected
+        - approved
+    BatchRow:
+      type: object
+      required:
+        - candidateEmail
+        - candidateName
+        - attendance
+        - marks
+      properties:
+        candidateEmail:
+          type: string
+          format: email
+          maxLength: 254
+        candidateName:
+          type: string
+          minLength: 1
+          maxLength: 160
+        attendance:
+          type: number
+          minimum: 0
+          maximum: 100
+          multipleOf: 0.01
+        marks:
+          type: number
+          minimum: 0
+          maximum: 100
+          multipleOf: 0.01
+        practicalMarks:
+          type: number
+          minimum: 0
+          maximum: 100
+          multipleOf: 0.01
+          nullable: true
+      additionalProperties: false
+    BatchUpload:
+      type: object
+      required:
+        - courseId
+        - rows
+      properties:
+        courseId:
+          type: string
+          format: uuid
+        rows:
+          type: array
+          items:
+            $ref: "#/components/schemas/BatchRow"
+          minItems: 1
+          maxItems: 2000
+      additionalProperties: false
+    BatchResubmit:
+      type: object
+      required:
+        - rows
+      properties:
+        courseId:
+          type: string
+          format: uuid
+        rows:
+          type: array
+          items:
+            $ref: "#/components/schemas/BatchRow"
+          minItems: 1
+          maxItems: 2000
+      additionalProperties: false
+    CsvIssue:
+      type: object
+      required:
+        - row
+        - field
+        - reason
+      properties:
+        row:
+          type: integer
+          minimum: 0
+          description: Data records are one-based. Zero indicates upload metadata or the header.
+        field:
+          type: string
+        reason:
+          type: string
+      additionalProperties: false
+    Batch:
+      type: object
+      required:
+        - id
+        - centreId
+        - courseId
+        - ruleVersionId
+        - status
+        - slaDeadline
+        - assignedOfficerId
+        - slaReassignments
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        centreId:
+          type: string
+          format: uuid
+        courseId:
+          type: string
+          format: uuid
+        ruleVersionId:
+          type: string
+          format: uuid
+        status:
+          $ref: "#/components/schemas/BatchStatus"
+        slaDeadline:
+          type: string
+          format: date-time
+          nullable: true
+        assignedOfficerId:
+          type: string
+          format: uuid
+          nullable: true
+        slaReassignments:
+          type: integer
+          minimum: 0
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        candidateCount:
+          type: integer
+          minimum: 0
+        qualifiedCount:
+          type: integer
+          minimum: 0
+        _count:
+          type: object
+          required:
+            - candidates
+          properties:
+            candidates:
+              type: integer
+              minimum: 0
+    RuleEvaluation:
+      type: object
+      required:
+        - qualified
+        - attendance
+        - marks
+        - practical
+        - failures
+      properties:
+        qualified:
+          type: boolean
+        attendance:
+          $ref: "#/components/schemas/RuleCheck"
+        marks:
+          $ref: "#/components/schemas/RuleCheck"
+        practical:
+          type: object
+          required:
+            - required
+            - actual
+            - minimum
+            - passed
+          properties:
+            required:
+              type: boolean
+            actual:
+              type: number
+              minimum: 0
+              maximum: 100
+              multipleOf: 0.01
+              nullable: true
+            minimum:
+              type: number
+              minimum: 0
+              maximum: 100
+              multipleOf: 0.01
+              nullable: true
+            passed:
+              type: boolean
+        failures:
+          type: array
+          items:
+            type: string
+    RuleCheck:
+      type: object
+      required:
+        - actual
+        - minimum
+        - passed
+      properties:
+        actual:
+          type: number
+          minimum: 0
+          maximum: 100
+          multipleOf: 0.01
+        minimum:
+          type: number
+          minimum: 0
+          maximum: 100
+          multipleOf: 0.01
+        passed:
+          type: boolean
+    BatchCandidate:
+      type: object
+      required:
+        - id
+        - batchId
+        - candidateId
+        - qualified
+        - overrideFlag
+      properties:
+        id:
+          type: string
+          format: uuid
+        batchId:
+          type: string
+          format: uuid
+        candidateId:
+          type: string
+          format: uuid
+        attendance:
+          type: string
+          description: Decimal serialized as a JSON string.
+        marks:
+          type: string
+        practicalMarks:
+          type: string
+          nullable: true
+        qualified:
+          type: boolean
+          nullable: true
+        ruleEvaluationJson:
+          type: object
+          required:
+            - qualified
+            - attendance
+            - marks
+            - practical
+            - failures
+          properties:
+            qualified:
+              type: boolean
+            attendance:
+              $ref: "#/components/schemas/RuleCheck"
+            marks:
+              $ref: "#/components/schemas/RuleCheck"
+            practical:
+              type: object
+              required:
+                - required
+                - actual
+                - minimum
+                - passed
+              properties:
+                required:
+                  type: boolean
+                actual:
+                  type: number
+                  minimum: 0
+                  maximum: 100
+                  multipleOf: 0.01
+                  nullable: true
+                minimum:
+                  type: number
+                  minimum: 0
+                  maximum: 100
+                  multipleOf: 0.01
+                  nullable: true
+                passed:
+                  type: boolean
+            failures:
+              type: array
+              items:
+                type: string
+          nullable: true
+        overrideFlag:
+          type: boolean
+        overrideReason:
+          type: string
+          nullable: true
+        overriddenBy:
+          type: string
+          format: uuid
+          nullable: true
+        candidate:
+          type: object
+          required:
+            - name
+            - email
+          properties:
+            name:
+              type: string
+              minLength: 1
+              maxLength: 160
+            email:
+              type: string
+              format: email
+              maxLength: 254
+    Vote:
+      type: object
+      required:
+        - id
+        - batchId
+        - officerId
+        - stage
+        - decision
+      properties:
+        id:
+          type: string
+          format: uuid
+        batchId:
+          type: string
+          format: uuid
+        officerId:
+          type: string
+          format: uuid
+        representedOfficerId:
+          type: string
+          format: uuid
+          nullable: true
+        stage:
+          type: string
+          enum:
+            - district_review
+            - quality_review
+            - state_review
+        decision:
+          type: string
+          enum:
+            - approve
+            - return_for_correction
+            - reject
+        comment:
+          type: string
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+    BatchReturn:
+      type: object
+      required:
+        - id
+        - batchId
+        - requestedBy
+        - stage
+        - reason
+        - status
+      properties:
+        id:
+          type: string
+          format: uuid
+        batchId:
+          type: string
+          format: uuid
+        requestedBy:
+          type: string
+          format: uuid
+        stage:
+          type: string
+          enum:
+            - district_review
+            - quality_review
+            - state_review
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 1500
+        status:
+          type: string
+          enum:
+            - open
+            - resolved
+        createdAt:
+          type: string
+          format: date-time
+        resolvedAt:
+          type: string
+          format: date-time
+          nullable: true
+    BatchDetail:
+      allOf:
+        - $ref: "#/components/schemas/Batch"
+        - type: object
+          required:
+            - ruleVersion
+            - candidates
+          properties:
+            ruleVersion:
+              allOf:
+                - $ref: "#/components/schemas/RuleVersion"
+                - type: object
+                  required:
+                    - course
+                  properties:
+                    course:
+                      type: object
+                      required:
+                        - code
+                        - name
+                      properties:
+                        code:
+                          type: string
+                        name:
+                          type: string
+                          minLength: 1
+                          maxLength: 160
+            candidates:
+              type: array
+              items:
+                $ref: "#/components/schemas/BatchCandidate"
+            votes:
+              type: array
+              items:
+                $ref: "#/components/schemas/Vote"
+            correctionRequests:
+              type: array
+              items:
+                $ref: "#/components/schemas/BatchReturn"
+    DecisionInput:
+      type: object
+      required:
+        - decision
+      properties:
+        decision:
+          type: string
+          enum:
+            - approve
+            - return
+            - reject
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 1500
+          description: Required for return and reject.
+        stage:
+          type: string
+          enum:
+            - district_review
+            - quality_review
+            - state_review
+          description: Send the displayed stage to reject stale review actions.
+      additionalProperties: false
+    OverrideInput:
+      type: object
+      required:
+        - overrideReason
+      properties:
+        overrideReason:
+          type: string
+          minLength: 1
+          maxLength: 1500
+      additionalProperties: false
+    Officer:
+      type: object
+      required:
+        - id
+        - name
+        - role
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 160
+        role:
+          type: string
+          enum:
+            - district_officer
+            - quality_officer
+            - state_office
+      additionalProperties: false
+    DelegationInput:
+      type: object
+      required:
+        - toOfficerId
+        - startsAt
+        - endsAt
+      properties:
+        toOfficerId:
+          type: string
+          format: uuid
+        startsAt:
+          type: string
+          format: date-time
+        endsAt:
+          type: string
+          format: date-time
+      additionalProperties: false
+    Delegation:
+      type: object
+      required:
+        - id
+        - fromOfficerId
+        - toOfficerId
+        - startsAt
+        - endsAt
+        - active
+      properties:
+        id:
+          type: string
+          format: uuid
+        fromOfficerId:
+          type: string
+          format: uuid
+        toOfficerId:
+          type: string
+          format: uuid
+        startsAt:
+          type: string
+          format: date-time
+        endsAt:
+          type: string
+          format: date-time
+        active:
+          type: boolean
+    RevokeInput:
+      type: object
+      required:
+        - reason
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 1500
+      additionalProperties: false
+    RevocationAccepted:
+      type: object
+      required:
+        - certNumber
+        - status
+        - eventId
+      properties:
+        certNumber:
+          type: string
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+          maxLength: 128
+        status:
+          type: string
+          enum:
+            - revocation_requested
+        eventId:
+          type: string
+          format: uuid
+      additionalProperties: false
+    CorrectionInput:
+      type: object
+      required:
+        - certNumber
+        - correctedName
+        - reason
+      properties:
+        certNumber:
+          type: string
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+          maxLength: 128
+        correctedName:
+          type: string
+          minLength: 1
+          maxLength: 160
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 1500
+      additionalProperties: false
+    CorrectionDecision:
+      type: object
+      required:
+        - decision
+      properties:
+        decision:
+          type: string
+          enum:
+            - approve
+            - reject
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 1500
+          description: Required for rejection.
+      additionalProperties: false
+    Correction:
+      type: object
+      required:
+        - id
+        - certNumber
+        - candidateId
+        - correctedName
+        - reason
+        - status
+      properties:
+        id:
+          type: string
+          format: uuid
+        certNumber:
+          type: string
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+          maxLength: 128
+        candidateId:
+          type: string
+          format: uuid
+        correctedName:
+          type: string
+          minLength: 1
+          maxLength: 160
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 1500
+        status:
+          type: string
+          enum:
+            - pending
+            - approved
+            - rejected
+        decisionReason:
+          type: string
+          nullable: true
+        decidedBy:
+          type: string
+          format: uuid
+          nullable: true
+        decidedAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+    DownloadableCertificate:
+      type: object
+      required:
+        - certNumber
+        - candidateName
+        - courseName
+        - status
+        - issuedAt
+        - ruleVersion
+        - replacesCertNumber
+        - replacedByCertNumber
+      properties:
+        certNumber:
+          type: string
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+          maxLength: 128
+        candidateName:
+          type: string
+        courseName:
+          type: string
+        status:
+          type: string
+          enum:
+            - active
+            - revoked
+            - replaced
+        issuedAt:
+          type: string
+          format: date-time
+        ruleVersion:
+          type: integer
+        replacesCertNumber:
+          type: string
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+          maxLength: 128
+          nullable: true
+        replacedByCertNumber:
+          type: string
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+          maxLength: 128
+          nullable: true
+      additionalProperties: false
+    VerificationResult:
+      type: object
+      required:
+        - certNumber
+        - status
+        - valid
+      properties:
+        certNumber:
+          type: string
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+          maxLength: 128
+        status:
+          type: string
+          enum:
+            - VALID
+            - REVOKED
+            - REPLACED
+            - NOT_FOUND
+        valid:
+          type: boolean
+        candidateNameMasked:
+          type: string
+          nullable: true
+        courseName:
+          type: string
+          nullable: true
+        issuedAt:
+          type: string
+          format: date-time
+          nullable: true
+        revokedAt:
+          type: string
+          format: date-time
+          nullable: true
+        replacedByCertNumber:
+          type: string
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+          maxLength: 128
+          nullable: true
+        ruleVersion:
+          type: integer
+          nullable: true
+        sha256Hash:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+          nullable: true
+      additionalProperties: false
+    BulkInput:
+      type: object
+      required:
+        - certNumbers
+      properties:
+        certNumbers:
+          type: array
+          items:
+            type: string
+            pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+            maxLength: 128
+          minItems: 1
+          maxItems: 1000
+          description: Order and duplicate entries are preserved in results.
+      additionalProperties: false
+    BulkResult:
+      type: object
+      required:
+        - results
+      properties:
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/VerificationResult"
+      additionalProperties: false
+    RebuildResult:
+      type: object
+      required:
+        - replayed
+        - revision
+        - cacheCleared
+      properties:
+        replayed:
+          type: integer
+          minimum: 0
+        revision:
+          type: string
+          pattern: "^[0-9]+$"
+          description: PostgreSQL revision encoded as a decimal string.
+        cacheCleared:
+          type: boolean
+      additionalProperties: false
+    ProviderSetting:
+      type: object
+      properties:
+        mode:
+          type: string
+          enum:
+            - healthy
+            - failure
+            - timeout
+            - offline
+        timeoutMs:
+          type: integer
+          minimum: 1
+          maximum: 120000
+        failureRate:
+          type: number
+          minimum: 0
+          maximum: 1
+      additionalProperties: false
+    ProviderPatch:
+      type: object
+      properties:
+        whatsapp:
+          $ref: "#/components/schemas/ProviderSetting"
+        sms:
+          $ref: "#/components/schemas/ProviderSetting"
+        webhook:
+          $ref: "#/components/schemas/ProviderSetting"
+      additionalProperties: false
+      minProperties: 1
+      description: Partial update for one or more providers. Each supplied provider object must contain at least one property. An empty or unknown property produces 400.
+    ProviderConfig:
+      type: object
+      required:
+        - whatsapp
+        - sms
+        - webhook
+      properties:
+        whatsapp:
+          $ref: "#/components/schemas/ProviderSetting"
+        sms:
+          $ref: "#/components/schemas/ProviderSetting"
+        webhook:
+          $ref: "#/components/schemas/ProviderSetting"
+      additionalProperties: false
+    ProviderMessage:
+      type: object
+      required:
+        - to
+        - message
+      properties:
+        to:
+          type: string
+          minLength: 1
+        message:
+          type: string
+          minLength: 1
+      additionalProperties: true
+    Receipt:
+      type: object
+      required:
+        - accepted
+        - receiptId
+      properties:
+        accepted:
+          type: boolean
+          enum:
+            - true
+        receiptId:
+          type: string
+          format: uuid
+      additionalProperties: false
+    ProviderLogs:
+      type: object
+      required:
+        - logs
+      properties:
+        logs:
+          type: array
+          items:
+            type: object
+            required:
+              - provider
+              - receivedAt
+              - correlationId
+              - outcome
+            properties:
+              provider:
+                type: string
+                enum:
+                  - whatsapp
+                  - sms
+                  - webhook
+              receivedAt:
+                type: string
+                format: date-time
+              correlationId:
+                type: string
+              outcome:
+                type: string
+                enum:
+                  - accepted
+                  - failure
+                  - timeout
+                  - offline
+                  - invalid_signature
+                  - invalid_payload
+              payload:
+                type: object
+                additionalProperties: true
+              signedRequest:
+                type: object
+                required:
+                  - signature
+                  - rawBody
+                properties:
+                  signature:
+                    type: string
+                  timestamp:
+                    type: string
+                  eventId:
+                    type: string
+                  rawBody:
+                    type: string
+                additionalProperties: false
+          maxItems: 500
+      additionalProperties: false
