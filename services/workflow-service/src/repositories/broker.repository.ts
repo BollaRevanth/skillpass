@@ -4,7 +4,7 @@ import { consumeWithRetry, declareTopology, eventExchange, type Subscription } f
 import { log } from '../http/logging.js';
 
 const projection: Subscription = {
-  name: 'workflow', routingKey: 'certificate.issued', additionalRoutingKeys: ['certificate.replaced'],
+  name: 'workflow', routingKey: 'certificate.issued', additionalRoutingKeys: ['certificate.replaced', 'delivery.status_updated'],
 };
 const feedKeys = [
   'batch.#', 'certificate.issued', 'certificate.replaced', 'certificate.revoked',

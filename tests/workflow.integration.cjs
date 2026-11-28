@@ -83,7 +83,10 @@ async function openStream(token, context) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
-  return async eventType => {
+  const pending = [];
+  return async (eventType, matches = () => true) => {
+    const index = pending.findIndex(item => item.eventType === eventType && matches(item.data));
+    if (index !== -1) return pending.splice(index, 1)[0].data;
     const deadline = globalThis.setTimeout(() => controller.abort(), 10000);
     try {
       for (;;) {
@@ -91,8 +94,13 @@ async function openStream(token, context) {
         if (marker !== -1) {
           const frame = buffer.slice(0, marker);
           buffer = buffer.slice(marker + 2);
-          if (frame.split('\n').includes('event: ' + eventType)) {
-            return JSON.parse(frame.split('\n').find(line => line.startsWith('data: ')).slice(6));
+          const lines = frame.split('\n');
+          const type = lines.find(line => line.startsWith('event: '))?.slice(7);
+          const payload = lines.find(line => line.startsWith('data: '))?.slice(6);
+          if (type && payload) {
+            const data = JSON.parse(payload);
+            if (type === eventType && matches(data)) return data;
+            pending.push({ eventType: type, data });
           }
           continue;
         }
@@ -104,24 +112,6 @@ async function openStream(token, context) {
       clearTimeout(deadline);
     }
   };
-}
-
-function publish(events) {
-  inContainer('workflow-service', `
-    const { connect } = require('amqplib');
-    const { createEvent, eventExchange } = require('@skillpass/shared');
-    (async () => {
-      const connection = await connect(process.env.RABBITMQ_URL);
-      try {
-        const channel = await connection.createConfirmChannel();
-        for (const { eventType, payload } of input) {
-          const event = createEvent('issuance-service', eventType, payload);
-          channel.publish(eventExchange, eventType, Buffer.from(JSON.stringify(event)), { persistent: true });
-        }
-        await channel.waitForConfirms();
-      } finally { await connection.close(); }
-    })().catch(error => { console.error(error); process.exitCode = 1; });
-  `, events);
 }
 
 test('workflow approvals, delegations, SLA, certificates and SSE', { timeout: 120_000 }, async t => {
@@ -248,11 +238,10 @@ test('workflow approvals, delegations, SLA, certificates and SSE', { timeout: 12
   });
 
   await t.test('issuance, replacement and delivery events reach SSE; corrections and revocation enqueue', async () => {
-    const cert = 'SP-' + tag;
-    const replaced = cert + '-R';
-    const reference = { certNumber: cert, batchId: batch.id, candidateId: candidate1.user.id };
-    publish([{ eventType: 'certificate.issued', payload: { ...reference, status: 'active' } }]);
-    assert.equal((await stream('certificate.issued')).payload.certNumber, cert);
+    const cert = await waitFor(() => query('issuance-service',
+      'SELECT cert_number FROM certificates WHERE batch_id = $1 AND candidate_id = $2 AND replaces_cert_number IS NULL',
+      [batch.id, candidate1.user.id])[0]?.cert_number);
+    assert.equal((await stream('certificate.issued', event => event.payload.certNumber === cert)).payload.certNumber, cert);
     await waitFor(() => query('workflow-service', 'SELECT cert_number FROM workflow_certificates WHERE cert_number = $1', [cert]).length);
     const correctionBody = { certNumber: cert, correctedName: 'Corrected Name', reason: 'Typo in legal name' };
     await post('/corrections', candidate2.token, correctionBody, 404);
@@ -261,12 +250,9 @@ test('workflow approvals, delegations, SLA, certificates and SSE', { timeout: 12
     assert.equal((await post('/corrections/' + correction.id + '/decision', state.token, { decision: 'approve' })).status, 'approved');
     assert.equal((await stream('certificate.correction_approved')).payload.certNumber, cert);
 
-    publish([
-      { eventType: 'certificate.replaced', payload: { ...reference, certNumber: replaced, replacesCertNumber: cert } },
-      { eventType: 'delivery.status_updated', payload: { ...reference, certNumber: replaced, channel: 'sms', status: 'succeeded' } },
-    ]);
-    assert.equal((await stream('certificate.replaced')).payload.replacesCertNumber, cert);
-    assert.equal((await stream('delivery.status_updated')).payload.channel, 'sms');
+    const replacement = await stream('certificate.replaced', event => event.payload.replacesCertNumber === cert);
+    const replaced = replacement.payload.certNumber;
+    assert.equal((await stream('delivery.status_updated', event => event.payload.certNumber === replaced)).payload.channel, 'whatsapp');
     await waitFor(() => query('workflow-service', 'SELECT cert_number FROM workflow_certificates WHERE cert_number = $1', [replaced]).length);
     await post('/certificates/' + replaced + '/revoke', state.token, { reason: 'Revocation fixture' }, 202);
     await post('/certificates/' + replaced + '/revoke', state.token, { reason: 'Duplicate' }, 409);

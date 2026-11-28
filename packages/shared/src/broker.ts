@@ -6,13 +6,14 @@ const retryExchange = 'skillpass.retry';
 const redeliveryExchange = 'skillpass.redelivery';
 
 export interface Subscription {
-  name: 'issuance' | 'verification' | 'workflow';
+  name: string;
   routingKey: string;
   additionalRoutingKeys?: readonly string[];
+  queueName?: string;
 }
 
 export function inboxName(subscription: Subscription): string {
-  return 'skillpass.' + subscription.name + '.inbox';
+  return subscription.queueName ?? 'skillpass.' + subscription.name + '.inbox';
 }
 
 export async function declareTopology(
@@ -65,14 +66,18 @@ export async function consumeWithRetry(
   handle: (message: ConsumeMessage) => Promise<void>,
   maxRetries = 3,
   onError: (error: unknown) => void = console.error,
+  prefetch = 8,
 ): Promise<Channel> {
   if (!Number.isSafeInteger(maxRetries) || maxRetries < 0) throw new RangeError('Invalid retry limit');
   const inbox = inboxName(subscription);
   const channel = await connection.createConfirmChannel();
   channel.on('error', onError);
-  await channel.prefetch(8);
+  await channel.prefetch(prefetch);
   await channel.consume(inbox, message => {
-    if (!message) return;
+    if (!message) {
+      void channel.close().catch(() => undefined);
+      return;
+    }
     void settle(message).catch(error => {
       onError(error);
       // Closing the channel returns outstanding unacknowledged deliveries to the broker.
@@ -84,7 +89,7 @@ export async function consumeWithRetry(
   async function settle(message: ConsumeMessage): Promise<void> {
     try {
       await handle(message);
-    } catch {
+    } catch (error) {
       const deaths: unknown = message.properties.headers?.['x-death'];
       const rejection = Array.isArray(deaths)
         ? deaths.find(entry => entry?.queue === inbox && entry.reason === 'rejected')
@@ -94,6 +99,7 @@ export async function consumeWithRetry(
         return;
       }
 
+      onError(error);
       await new Promise<void>((resolve, reject) => {
         const publishToken = randomUUID();
         let returned = false;

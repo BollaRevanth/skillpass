@@ -1,6 +1,6 @@
 # SkillPass
 
-SkillPass provides a working certificate approval workflow, an event-driven backend foundation, and a minimal React client.
+SkillPass provides certificate approval, PDF issuance and delivery, public and partner verification, and a minimal React client.
 
 ```sh
 docker compose up --build -d
@@ -43,3 +43,15 @@ The seed is rerunnable. Demo email addresses use `@skillpass.test` with the loca
 - `POST /api/delegations` accepts `{toOfficerId,startsAt,endsAt}`. Use `GET /api/batches?assignedToMe=true` to view your queue. The SLA worker tries one handoff per stage, then escalates the batch to state review. Configure the deadline, SLA check interval, and outbox check interval with `WORKFLOW_SLA_MS`, `WORKFLOW_SLA_POLL_MS`, and `WORKFLOW_OUTBOX_POLL_MS`.
 - `POST /api/certificates/:certNumber/revoke` accepts `{reason}`. `POST /api/corrections` accepts `{certNumber,correctedName,reason}` and `POST /api/corrections/:id/decision` accepts `{decision,reason?}`. Workflow recognizes certificates after receiving issuance or replacement events from RabbitMQ. Those event payloads carry `certNumber`, `candidateId` and `batchId`. A replacement also carries `replacesCertNumber`.
 - `GET /api/events/stream` is a live bearer-authenticated SSE feed. Browsers can use streaming `fetch` with the Authorization header. The feed scopes updates to authorized users and excludes roster and correction details. Use the read API to refresh state after reconnecting. Outbox messages are retried with the same event ID if the broker confirm or database update fails.
+
+## Issuance and verification
+
+- State approval durably schedules one PDF job for each qualifying candidate. Issuance keeps one original per batch and candidate and one active certificate per candidate and course. PDFs persist in the `certificate-data` Docker volume. Each QR opens `/verify/:certNumber` at `PUBLIC_VERIFICATION_URL`.
+- `GET http://localhost:4002/api/certificates/:certNumber/download` accepts a workflow bearer token from the certificate owner or a state officer. Sign in again to obtain a token containing the state role after upgrading from Phase 2.
+- Delivery tries WhatsApp once plus three delayed retries before starting SMS. SMS uses the same retry limit. When an approval event includes a candidate phone, issuance uses it. Demo rosters carry email addresses, which the local mock providers accept as recipients. Provider calls and partner webhooks are at-least-once and carry stable delivery identifiers for deduplication.
+- `GET http://localhost:4003/api/v1/verify/:certNumber` is public and returns masked details and `VALID`, `REVOKED`, `REPLACED`, or `NOT_FOUND`. A missing certificate returns HTTP 404. Replacement responses include `replacedByCertNumber`. The verifier reads its own PostgreSQL database and can continue serving with workflow and issuance stopped.
+- `POST http://localhost:4003/api/v1/verify/bulk` takes `{"certNumbers":["..."]}` and the `X-API-Key` header. Send up to 1,000 numbers. Results follow input order. The limit counts requests per partner over a rolling minute and returns `Retry-After` on HTTP 429. During Redis downtime the limiter uses local process memory.
+- Interested partners receive revocation and replacement webhooks after performing a bulk lookup. The signature covers the exact JSON bytes, including the timestamp, and retries retain the same `X-SkillPass-Event-Id`. Delays grow to one minute and delivery continues until the partner accepts the webhook.
+- `POST http://localhost:4003/api/internal/rebuild` requires `X-Internal-Key` matching `VERIFICATION_INTERNAL_KEY`. Run `npm run rebuild` to call the same operation from Compose. Rebuild replaces the projection from the immutable event log without resending partner webhooks. Cache revisions prevent stale results if Redis is unavailable while a certificate changes.
+
+Run `npm run seed` before `npm run test:certificates`. The certificate suite temporarily stops and restarts local services and changes mock provider modes to exercise recovery.

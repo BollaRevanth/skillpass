@@ -7,6 +7,7 @@ export function createDatabaseRepository() {
   const adapter = new PrismaPg({ connectionString, connectionTimeoutMillis: 2000, query_timeout: 3000 });
   const prisma = new PrismaClient({ adapter });
   return {
+    prisma,
     async check() {
       await prisma.$queryRaw`SELECT 1`;
     },

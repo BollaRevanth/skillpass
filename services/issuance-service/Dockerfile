@@ -12,6 +12,7 @@ RUN npm run build -w @skillpass/shared \
     && npm run prisma:generate -w @skillpass/issuance-service \
     && npm run build -w @skillpass/issuance-service
 WORKDIR /app/services/issuance-service
+RUN install -d -o node -g node /data/certs
 USER node
 EXPOSE 4002
 CMD ["sh", "-c", "npm run prisma:deploy && exec node dist/index.js"]

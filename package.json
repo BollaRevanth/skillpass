@@ -16,6 +16,8 @@
     "test": "npm run build && node --test tests/*.test.cjs",
     "test:compose": "node --test tests/compose.integration.cjs",
     "test:workflow": "node --test tests/workflow.integration.cjs",
+    "test:certificates": "node --test tests/certificates.integration.cjs",
+    "rebuild": "docker compose exec -T verification-service npm run rebuild",
     "seed": "docker compose exec -T workflow-service npm run seed && docker compose exec -T verification-service npm run seed"
   },
   "overrides": {

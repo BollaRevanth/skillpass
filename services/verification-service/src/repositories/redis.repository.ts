@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { clearTimeout, setTimeout } from 'node:timers';
 import { createClient } from 'redis';
 
 const windowMs = 60_000;
+const verifyKey = (number: string) => 'verify:' + number;
 
 // Use the Redis clock and make pruning, counting, and admitting one atomic operation.
 const admit = `
@@ -28,6 +30,13 @@ export function createRedisRepository(url: string) {
   });
   client.on('error', error => console.error('Redis connection:', error));
 
+  function bounded<T>(work: Promise<T>): Promise<T> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Redis command timed out')), 350);
+      void work.then(resolve, reject).finally(() => clearTimeout(timer));
+    });
+  }
+
   return {
     start() {
       void client.connect().catch(error => console.error('Redis startup:', error));
@@ -39,21 +48,35 @@ export function createRedisRepository(url: string) {
       if (client.isOpen) client.destroy();
     },
     async getCachedRecord(certNumber: string): Promise<unknown> {
-      const value = await client.get('skillpass:verification:record:' + certNumber);
+      const value = await bounded(client.get(verifyKey(certNumber)));
       return value === null ? null : JSON.parse(value);
     },
     async cacheRecord(certNumber: string, record: unknown, ttlSeconds: number): Promise<void> {
-      await client.set('skillpass:verification:record:' + certNumber, JSON.stringify(record), { EX: ttlSeconds });
+      await bounded(client.set(verifyKey(certNumber), JSON.stringify(record), { EX: ttlSeconds }));
     },
     async invalidateRecord(certNumber: string): Promise<void> {
-      await client.del('skillpass:verification:record:' + certNumber);
+      await bounded(client.del(verifyKey(certNumber)));
+    },
+    async cachedMany(numbers: string[]): Promise<(string | null)[]> {
+      return bounded(client.mGet(numbers.map(verifyKey)));
+    },
+    async cacheMany(entries: { certNumber: string; value: unknown }[]) {
+      if (!entries.length) return;
+      const multi = client.multi();
+      for (const { certNumber, value } of entries) multi.set(verifyKey(certNumber), JSON.stringify(value), { EX: 300 });
+      await bounded(multi.exec());
+    },
+    async clearVerificationCache() {
+      for await (const keys of client.scanIterator({ MATCH: 'verify:*', COUNT: 500 })) {
+        if (keys.length) await bounded(client.unlink(keys));
+      }
     },
     async checkPartnerLimit(partnerId: string, limit: number) {
       if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('Partner limit must be a positive integer');
-      const [allowed, remaining, retryAfterMs] = await client.eval(admit, {
+      const [allowed, remaining, retryAfterMs] = await bounded(client.eval(admit, {
         keys: ['skillpass:verification:limit:' + partnerId],
         arguments: [String(windowMs), String(limit), randomUUID()],
-      }) as [number, number, number];
+      })) as [number, number, number];
       return { allowed: allowed === 1, remaining, retryAfterMs };
     },
   };

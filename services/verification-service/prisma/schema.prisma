@@ -23,13 +23,13 @@ enum WebhookDeliveryStatus {
 model VerificationRecord {
   certNumber           String             @id @map("cert_number")
   status               VerificationStatus
-  candidateNameMasked  String             @map("candidate_name_masked")
-  courseName           String             @map("course_name")
-  issuedAt             DateTime           @map("issued_at") @db.Timestamptz(3)
+  candidateNameMasked  String?            @map("candidate_name_masked")
+  courseName           String?            @map("course_name")
+  issuedAt             DateTime?          @map("issued_at") @db.Timestamptz(3)
   revokedAt            DateTime?          @map("revoked_at") @db.Timestamptz(3)
   replacedByCertNumber String?            @map("replaced_by_cert_number")
-  ruleVersion          Int                @map("rule_version")
-  sha256Hash           String             @map("sha256_hash") @db.VarChar(64)
+  ruleVersion          Int?               @map("rule_version")
+  sha256Hash           String?            @map("sha256_hash") @db.VarChar(64)
 
   @@map("verification_records")
 }
@@ -39,6 +39,7 @@ model VerificationEventLog {
   eventId    String   @map("event_id") @db.Uuid
   eventType  String   @map("event_type")
   envelope   Json     @db.JsonB
+  rawEnvelope String? @map("raw_envelope")
   receivedAt DateTime @default(now()) @map("received_at") @db.Timestamptz(3)
 
   @@index([eventId])
@@ -65,6 +66,7 @@ model PartnerLookup {
   partner    PartnerApiKey @relation(fields: [partnerId], references: [partnerId])
 
   @@index([partnerId, lookedUpAt])
+  @@index([certNumber, partnerId])
   @@map("partner_lookups")
 }
 
@@ -90,4 +92,23 @@ model ProcessedEvent {
   processedAt DateTime @default(now()) @map("processed_at") @db.Timestamptz(3)
 
   @@map("processed_events")
+}
+
+model VerificationProjectionState {
+  id       Int    @id
+  revision BigInt @default(0)
+
+  @@map("verification_projection_state")
+}
+
+model OutboxEvent {
+  id            String    @id @default(uuid()) @db.Uuid
+  eventType     String    @map("event_type")
+  correlationId String    @map("correlation_id")
+  envelope      Json      @db.JsonB
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  publishedAt   DateTime? @map("published_at") @db.Timestamptz(3)
+
+  @@index([publishedAt, createdAt])
+  @@map("outbox_events")
 }

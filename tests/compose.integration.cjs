@@ -59,6 +59,7 @@ test('each service has a completed migration and owns an isolated database', () 
           const migrations = await pool.query("SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL");
           const expected = ['20261128000000_init'];
           if ('${name}' === 'workflow') expected.push('20261128010000_workflow');
+          if ('${name}' !== 'workflow') expected.push('20261128020000_${name}');
           assert.deepEqual(migrations.rows.map(row => row.migration_name).sort(), expected);
           const isolation = await pool.query("SELECT datname FROM pg_database WHERE datname IN ('workflow_db', 'issuance_db', 'verification_db') AND has_database_privilege(datname, 'CONNECT')");
           assert.deepEqual(isolation.rows.map(row => row.datname), ['${name}_db']);
@@ -193,7 +194,7 @@ test('a manually rejected event retries after the delay and a persistent failure
           assert.equal(JSON.parse(message.content).eventId, event.eventId);
           seen.push(Date.now());
           throw new Error('Simulated persistent failure');
-        }, 1);
+        }, 1, () => undefined);
         channel.publish(eventExchange, subscription.routingKey, Buffer.from(JSON.stringify(event)), { persistent: true });
         await channel.waitForConfirms();
         const deadline = Date.now() + retryDelay + 10_000;

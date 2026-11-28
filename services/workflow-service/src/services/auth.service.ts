@@ -27,7 +27,7 @@ export function authService(users: ReturnType<typeof usersRepository>, secret: s
   if (Buffer.byteLength(secret) < 32) throw new Error('JWT_SECRET must be at least 32 bytes');
 
   function session(user: Actor) {
-    const token = jwt.sign({}, secret, {
+    const token = jwt.sign({ role: user.role }, secret, {
       algorithm: 'HS256', expiresIn: '1h', issuer, audience, subject: user.id,
     });
     return { token, user };

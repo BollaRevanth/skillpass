@@ -11,7 +11,7 @@ async function main() {
           'content-type': 'application/json',
         },
         body: JSON.stringify({
-          pattern: '^skillpass\\.(issuance|verification|workflow)\\.(inbox|retry)$',
+          pattern: '^(skillpass\\.(issuance|verification|workflow)\\.(inbox|retry)|skillpass\\.(issuance\\.(generate_cert|deliver_cert)|verification\\.partner_webhook)\\.retry|(issuance\\.(generate_cert|deliver_cert)|verification\\.partner_webhook)(\\.backoff\\.[0-9]+)?)$',
           definition: { 'dead-letter-strategy': 'at-least-once', overflow: 'reject-publish' },
           'apply-to': 'quorum_queues',
         }),

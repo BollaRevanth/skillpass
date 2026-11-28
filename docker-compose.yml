@@ -100,9 +100,17 @@ services:
     environment:
       <<: *broker-env
       DATABASE_URL: postgresql://issuance_app:${ISSUANCE_DB_PASSWORD:-issuance_local}@postgres:5432/issuance_db?connect_timeout=2&socket_timeout=3
+      JWT_SECRET: ${JWT_SECRET:-skillpass_local_dev_jwt_secret_2026_change_me}
+      CERT_DIRECTORY: /data/certs
+      PUBLIC_VERIFICATION_URL: ${PUBLIC_VERIFICATION_URL:-http://localhost:5173}
+      MOCK_PROVIDER_URL: http://mock-providers:4004
+      DELIVERY_TIMEOUT_MS: ${DELIVERY_TIMEOUT_MS:-1000}
+      DELIVERY_BACKOFF_MS: ${DELIVERY_BACKOFF_MS:-1000}
       PORT: 4002
     healthcheck: *backend-health
     depends_on: *backend-dependencies
+    volumes:
+      - certificate-data:/data/certs
     restart: unless-stopped
 
   verification-service:
@@ -116,6 +124,9 @@ services:
       DATABASE_URL: postgresql://verification_app:${VERIFICATION_DB_PASSWORD:-verification_local}@postgres:5432/verification_db?connect_timeout=2&socket_timeout=3
       PORT: 4003
       REDIS_URL: redis://redis:6379
+      VERIFICATION_INTERNAL_KEY: ${VERIFICATION_INTERNAL_KEY:-skillpass_local_internal_rebuild_key}
+      WEBHOOK_TIMEOUT_MS: ${WEBHOOK_TIMEOUT_MS:-1500}
+      WEBHOOK_BACKOFF_MS: ${WEBHOOK_BACKOFF_MS:-1000}
       DEMO_PARTNER_API_KEY: ${DEMO_PARTNER_API_KEY:-skillpass-demo-partner-key-2026}
       DEMO_PARTNER_WEBHOOK_URL: ${DEMO_PARTNER_WEBHOOK_URL:-http://mock-providers:4004/webhook/receive}
       MOCK_WEBHOOK_SECRET: ${MOCK_WEBHOOK_SECRET:-skillpass_mock_webhook}
@@ -149,3 +160,4 @@ volumes:
   postgres-data:
   redis-data:
   rabbitmq-data:
+  certificate-data:

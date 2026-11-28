@@ -35,6 +35,8 @@ model Certificate {
   candidateName        String            @map("candidate_name")
   courseName           String            @map("course_name")
   ruleVersionId        String            @map("rule_version_id") @db.Uuid
+  ruleVersion          Int               @default(1) @map("rule_version")
+  deliveryRecipient    String?           @map("delivery_recipient")
   pdfPath              String            @map("pdf_path")
   sha256Hash           String            @map("sha256_hash") @db.VarChar(64)
   replacesCertNumber   String?           @map("replaces_cert_number")
@@ -57,7 +59,7 @@ model DeliveryAttempt {
   updatedAt     DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
   certificate   Certificate     @relation(fields: [certificateId], references: [id])
 
-  @@unique([certificateId, channel])
+  @@unique([certificateId, channel, attemptCount])
   @@map("delivery_attempts")
 }
 
