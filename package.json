@@ -14,7 +14,9 @@
     "build": "npm run build --workspaces --if-present",
     "prisma:generate": "npm run prisma:generate --workspaces --if-present",
     "test": "npm run build && node --test tests/*.test.cjs",
-    "test:compose": "node --test tests/compose.integration.cjs"
+    "test:compose": "node --test tests/compose.integration.cjs",
+    "test:workflow": "node --test tests/workflow.integration.cjs",
+    "seed": "docker compose exec -T workflow-service npm run seed && docker compose exec -T verification-service npm run seed"
   },
   "overrides": {
     "@prisma/config": { "effect": "3.22.5" }

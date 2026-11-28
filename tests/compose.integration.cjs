@@ -57,7 +57,9 @@ test('each service has a completed migration and owns an isolated database', () 
           const { rows } = await pool.query("SELECT current_database() AS db, current_user AS role");
           assert.deepEqual(rows[0], { db: '${name}_db', role: '${name}_app' });
           const migrations = await pool.query("SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL");
-          assert.deepEqual(migrations.rows.map(row => row.migration_name), ['20261128000000_init']);
+          const expected = ['20261128000000_init'];
+          if ('${name}' === 'workflow') expected.push('20261128010000_workflow');
+          assert.deepEqual(migrations.rows.map(row => row.migration_name).sort(), expected);
           const isolation = await pool.query("SELECT datname FROM pg_database WHERE datname IN ('workflow_db', 'issuance_db', 'verification_db') AND has_database_privilege(datname, 'CONNECT')");
           assert.deepEqual(isolation.rows.map(row => row.datname), ['${name}_db']);
         } finally {
@@ -169,20 +171,22 @@ test('the event log is immutable and Redis admits concurrent requests atomically
 });
 
 test('a manually rejected event retries after the delay and a persistent failure is parked', () => {
-  inContainer('issuance-service', `
+  inContainer('workflow-service', `
     const assert = require('node:assert/strict');
     const { setTimeout } = require('node:timers/promises');
     const { connect } = require('amqplib');
-    const { eventExchange, inboxName, consumeWithRetry, createEvent } = require('@skillpass/shared');
-    const subscription = { name: 'issuance', routingKey: 'batch.approved' };
+    const { randomUUID } = require('node:crypto');
+    const { eventExchange, inboxName, consumeWithRetry, createEvent, declareTopology } = require('@skillpass/shared');
+    const name = 'integration-' + randomUUID();
+    const subscription = { name, routingKey: 'test.' + name };
     const inbox = inboxName(subscription);
     const parking = inbox + '.parking';
     (async () => {
       const connection = await connect(process.env.RABBITMQ_URL);
+      const channel = await connection.createConfirmChannel();
       try {
-        const channel = await connection.createConfirmChannel();
-        assert.equal((await channel.checkQueue(inbox)).messageCount, 0);
-        assert.equal((await channel.checkQueue(parking)).messageCount, 0);
+        const retryDelay = 500;
+        await declareTopology(channel, subscription, retryDelay);
         const event = createEvent('workflow-service', 'batch.approved', { fixture: true });
         const seen = [];
         await consumeWithRetry(connection, subscription, async message => {
@@ -190,9 +194,8 @@ test('a manually rejected event retries after the delay and a persistent failure
           seen.push(Date.now());
           throw new Error('Simulated persistent failure');
         }, 1);
-        channel.publish(eventExchange, event.eventType, Buffer.from(JSON.stringify(event)), { persistent: true });
+        channel.publish(eventExchange, subscription.routingKey, Buffer.from(JSON.stringify(event)), { persistent: true });
         await channel.waitForConfirms();
-        const retryDelay = Number(process.env.RABBITMQ_RETRY_DELAY_MS);
         const deadline = Date.now() + retryDelay + 10_000;
         let parked;
         while (Date.now() < deadline) {
@@ -207,6 +210,9 @@ test('a manually rejected event retries after the delay and a persistent failure
         assert.ok(seen[1] - seen[0] >= retryDelay - 100);
         assert.equal((await channel.checkQueue(inbox)).messageCount, 0);
       } finally {
+        for (const queue of [inbox, 'skillpass.' + name + '.retry', parking]) {
+          await channel.deleteQueue(queue).catch(() => undefined);
+        }
         await connection.close();
       }
     })().catch(error => { console.error(error); process.exitCode = 1; });

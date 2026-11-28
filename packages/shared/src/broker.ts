@@ -6,15 +6,16 @@ const retryExchange = 'skillpass.retry';
 const redeliveryExchange = 'skillpass.redelivery';
 
 export interface Subscription {
-  name: 'issuance' | 'verification';
+  name: 'issuance' | 'verification' | 'workflow';
   routingKey: string;
+  additionalRoutingKeys?: readonly string[];
 }
 
 export function inboxName(subscription: Subscription): string {
   return 'skillpass.' + subscription.name + '.inbox';
 }
 
-async function declareTopology(
+export async function declareTopology(
   channel: Channel,
   subscription: Subscription | undefined,
   retryDelayMs: number,
@@ -52,6 +53,9 @@ async function declareTopology(
   await channel.bindQueue(inbox, redeliveryExchange, inbox);
   await channel.bindQueue(retry, retryExchange, retry);
   await channel.bindQueue(inbox, eventExchange, subscription.routingKey);
+  for (const key of subscription.additionalRoutingKeys ?? []) {
+    await channel.bindQueue(inbox, eventExchange, key);
+  }
 }
 
 // Used when a business handler is attached. Duplicate deliveries still require an idempotent handler.
@@ -60,16 +64,17 @@ export async function consumeWithRetry(
   subscription: Subscription,
   handle: (message: ConsumeMessage) => Promise<void>,
   maxRetries = 3,
+  onError: (error: unknown) => void = console.error,
 ): Promise<Channel> {
   if (!Number.isSafeInteger(maxRetries) || maxRetries < 0) throw new RangeError('Invalid retry limit');
   const inbox = inboxName(subscription);
   const channel = await connection.createConfirmChannel();
-  channel.on('error', error => console.error('RabbitMQ consumer channel:', error));
+  channel.on('error', onError);
   await channel.prefetch(8);
   await channel.consume(inbox, message => {
     if (!message) return;
     void settle(message).catch(error => {
-      console.error('RabbitMQ settlement failed:', error);
+      onError(error);
       // Closing the channel returns outstanding unacknowledged deliveries to the broker.
       void channel.close().catch(() => undefined);
     });

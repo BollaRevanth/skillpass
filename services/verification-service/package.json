@@ -5,6 +5,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
+    "seed": "node dist/seed.js",
     "prisma:generate": "prisma generate",
     "prisma:deploy": "prisma migrate deploy"
   },

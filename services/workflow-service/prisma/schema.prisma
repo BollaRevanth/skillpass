@@ -49,6 +49,8 @@ model User {
   name            String
   email           String              @unique
   role            UserRole
+  passwordHash    String?             @map("password_hash")
+  districtId      String?             @map("district_id")
   createdAt       DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
   delegationsFrom Delegation[]        @relation("DelegationFrom")
   delegationsTo   Delegation[]        @relation("DelegationTo")
@@ -58,6 +60,7 @@ model User {
   approvalVotes   ApprovalVote[]
   corrections     CorrectionRequest[]
   auditLogs       AuditLog[]
+  assignments     Batch[]             @relation("AssignedOfficer")
 
   @@map("users")
 }
@@ -107,15 +110,19 @@ model Batch {
   ruleVersionId      String              @map("rule_version_id") @db.Uuid
   status             BatchStatus         @default(draft)
   slaDeadline        DateTime?           @map("sla_deadline") @db.Timestamptz(3)
+  assignedOfficerId  String?             @map("assigned_officer_id") @db.Uuid
+  slaReassignments   Int                 @default(0) @map("sla_reassignments")
   createdAt          DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt          DateTime            @updatedAt @map("updated_at") @db.Timestamptz(3)
   centre             User                @relation(fields: [centreId], references: [id])
+  assignedOfficer    User?               @relation("AssignedOfficer", fields: [assignedOfficerId], references: [id], onDelete: SetNull)
   ruleVersion        CourseRuleVersion   @relation(fields: [ruleVersionId, courseId], references: [id, courseId], onDelete: Restrict, onUpdate: Restrict)
   candidates         BatchCandidate[]
   votes              ApprovalVote[]
   correctionRequests CorrectionRequest[]
 
   @@index([status, slaDeadline])
+  @@index([assignedOfficerId, status])
   @@map("batches")
 }
 
@@ -143,6 +150,7 @@ model ApprovalVote {
   id        String           @id @default(uuid()) @db.Uuid
   batchId   String           @map("batch_id") @db.Uuid
   officerId String           @map("officer_id") @db.Uuid
+  representedOfficerId String? @map("represented_officer_id") @db.Uuid
   stage     ApprovalStage
   decision  ApprovalDecision
   comment   String?
@@ -151,6 +159,7 @@ model ApprovalVote {
   officer   User             @relation(fields: [officerId], references: [id])
 
   @@unique([batchId, officerId, stage])
+  @@unique([batchId, representedOfficerId, stage])
   @@map("approval_votes")
 }
 
@@ -195,4 +204,51 @@ model OutboxEvent {
 
   @@index([publishedAt, createdAt])
   @@map("outbox_events")
+}
+
+enum WorkflowCertificateStatus {
+  active
+  revocation_requested
+  replaced
+}
+
+enum CertificateCorrectionStatus {
+  pending
+  approved
+  rejected
+}
+
+model WorkflowCertificate {
+  certNumber  String                    @id @map("cert_number")
+  candidateId String                    @map("candidate_id") @db.Uuid
+  batchId     String                    @map("batch_id") @db.Uuid
+  status      WorkflowCertificateStatus @default(active)
+  corrections CertificateCorrection[]
+
+  @@index([candidateId])
+  @@map("workflow_certificates")
+}
+
+model CertificateCorrection {
+  id             String                      @id @default(uuid()) @db.Uuid
+  certNumber     String                      @map("cert_number")
+  candidateId    String                      @map("candidate_id") @db.Uuid
+  correctedName  String                      @map("corrected_name")
+  reason         String
+  status         CertificateCorrectionStatus @default(pending)
+  decisionReason String?                     @map("decision_reason")
+  decidedBy      String?                     @map("decided_by") @db.Uuid
+  decidedAt      DateTime?                   @map("decided_at") @db.Timestamptz(3)
+  createdAt      DateTime                    @default(now()) @map("created_at") @db.Timestamptz(3)
+  certificate    WorkflowCertificate         @relation(fields: [certNumber], references: [certNumber])
+
+  @@index([candidateId, createdAt])
+  @@map("certificate_corrections")
+}
+
+model WorkflowInboxEvent {
+  id          String   @id @db.Uuid
+  processedAt DateTime @default(now()) @map("processed_at") @db.Timestamptz(3)
+
+  @@map("workflow_inbox_events")
 }

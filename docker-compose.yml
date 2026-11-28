@@ -80,6 +80,12 @@ services:
     environment:
       <<: *broker-env
       DATABASE_URL: postgresql://workflow_app:${WORKFLOW_DB_PASSWORD:-workflow_local}@postgres:5432/workflow_db?connect_timeout=2&socket_timeout=3
+      JWT_SECRET: ${JWT_SECRET:-skillpass_local_dev_jwt_secret_2026_change_me}
+      DEMO_PASSWORD: ${DEMO_PASSWORD:-SkillPass-demo-2026}
+      WORKFLOW_SLA_MS: ${WORKFLOW_SLA_MS:-300000}
+      WORKFLOW_SLA_POLL_MS: ${WORKFLOW_SLA_POLL_MS:-15000}
+      WORKFLOW_OUTBOX_POLL_MS: ${WORKFLOW_OUTBOX_POLL_MS:-500}
+      WORKFLOW_CLIENT_ORIGINS: ${WORKFLOW_CLIENT_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
       PORT: 4001
     healthcheck: *backend-health
     depends_on: *backend-dependencies
@@ -110,6 +116,9 @@ services:
       DATABASE_URL: postgresql://verification_app:${VERIFICATION_DB_PASSWORD:-verification_local}@postgres:5432/verification_db?connect_timeout=2&socket_timeout=3
       PORT: 4003
       REDIS_URL: redis://redis:6379
+      DEMO_PARTNER_API_KEY: ${DEMO_PARTNER_API_KEY:-skillpass-demo-partner-key-2026}
+      DEMO_PARTNER_WEBHOOK_URL: ${DEMO_PARTNER_WEBHOOK_URL:-http://mock-providers:4004/webhook/receive}
+      MOCK_WEBHOOK_SECRET: ${MOCK_WEBHOOK_SECRET:-skillpass_mock_webhook}
     healthcheck: *backend-health
     depends_on:
       <<: *backend-dependencies
