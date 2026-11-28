@@ -1,8 +1,10 @@
 import { Router } from 'express';
-import { downloadController } from '../controllers/download.controller.js';
+import { certificatesController } from '../controllers/download.controller.js';
 
-export function certificateRoutes(...args: Parameters<typeof downloadController>) {
+export function certificateRoutes(...args: Parameters<typeof certificatesController>) {
   const router = Router();
-  router.get('/api/certificates/:certNumber/download', downloadController(...args));
+  const { authenticate, list, download } = certificatesController(...args);
+  router.get('/api/certificates', authenticate, list);
+  router.get('/api/certificates/:certNumber/download', authenticate, download);
   return router;
 }

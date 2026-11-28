@@ -31,6 +31,7 @@ export function createMockProviderController(service: MockProviderService) {
         try {
           const result = await service.receive(
             provider, request.body, request.get('X-SkillPass-Signature'), correlationId, abort.signal,
+            { eventId: request.get('X-SkillPass-Event-Id'), timestamp: request.get('X-SkillPass-Timestamp') },
           );
           if ('disconnect' in result) {
             response.destroy();

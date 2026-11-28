@@ -50,7 +50,7 @@ services:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-skillpass}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-skillpass_local}
     ports:
-      - "127.0.0.1:15672:15672"
+      - "127.0.0.1:${RABBITMQ_HOST_PORT:-15672}:15672"
     volumes:
       - rabbitmq-data:/var/lib/rabbitmq
     healthcheck:
@@ -76,7 +76,7 @@ services:
       context: .
       dockerfile: services/workflow-service/Dockerfile
     ports:
-      - "127.0.0.1:4001:4001"
+      - "127.0.0.1:${WORKFLOW_HOST_PORT:-4001}:4001"
     environment:
       <<: *broker-env
       DATABASE_URL: postgresql://workflow_app:${WORKFLOW_DB_PASSWORD:-workflow_local}@postgres:5432/workflow_db?connect_timeout=2&socket_timeout=3
@@ -96,7 +96,7 @@ services:
       context: .
       dockerfile: services/issuance-service/Dockerfile
     ports:
-      - "127.0.0.1:4002:4002"
+      - "127.0.0.1:${ISSUANCE_HOST_PORT:-4002}:4002"
     environment:
       <<: *broker-env
       DATABASE_URL: postgresql://issuance_app:${ISSUANCE_DB_PASSWORD:-issuance_local}@postgres:5432/issuance_db?connect_timeout=2&socket_timeout=3
@@ -118,7 +118,7 @@ services:
       context: .
       dockerfile: services/verification-service/Dockerfile
     ports:
-      - "127.0.0.1:4003:4003"
+      - "127.0.0.1:${VERIFICATION_HOST_PORT:-4003}:4003"
     environment:
       <<: *broker-env
       DATABASE_URL: postgresql://verification_app:${VERIFICATION_DB_PASSWORD:-verification_local}@postgres:5432/verification_db?connect_timeout=2&socket_timeout=3
@@ -142,7 +142,7 @@ services:
       context: .
       dockerfile: services/mock-providers/Dockerfile
     ports:
-      - "127.0.0.1:4004:4004"
+      - "127.0.0.1:${MOCK_HOST_PORT:-4004}:4004"
     environment:
       MOCK_WEBHOOK_SECRET: ${MOCK_WEBHOOK_SECRET:-skillpass_mock_webhook}
       PORT: 4004
@@ -154,7 +154,11 @@ services:
       context: .
       dockerfile: client/Dockerfile
     ports:
-      - "127.0.0.1:5173:5173"
+      - "127.0.0.1:${CLIENT_HOST_PORT:-5173}:5173"
+    environment:
+      WORKFLOW_PROXY_TARGET: http://workflow-service:4001
+      ISSUANCE_PROXY_TARGET: http://issuance-service:4002
+      VERIFICATION_PROXY_TARGET: http://verification-service:4003
 
 volumes:
   postgres-data:

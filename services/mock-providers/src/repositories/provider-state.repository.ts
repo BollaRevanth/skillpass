@@ -15,6 +15,7 @@ export interface ProviderLog {
   correlationId: string;
   outcome: 'accepted' | 'failure' | 'timeout' | 'offline' | 'invalid_signature' | 'invalid_payload';
   payload?: Record<string, unknown>;
+  signedRequest?: { signature: string; timestamp?: string; eventId?: string; rawBody: string };
 }
 
 export function createProviderStateRepository() {

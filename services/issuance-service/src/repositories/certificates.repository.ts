@@ -6,6 +6,14 @@ export function certificatesRepository(prisma: PrismaClient) {
       return prisma.$transaction(work, { maxWait: 5000, timeout: 15000 });
     },
     lookup: (certNumber: string) => prisma.certificate.findUnique({ where: { certNumber } }),
+    list: (candidateId: string | undefined, limit: number, offset: number) => prisma.certificate.findMany({
+      where: { candidateId }, take: limit, skip: offset,
+      orderBy: [{ issuedAt: 'desc' }, { certNumber: 'asc' }],
+      select: {
+        certNumber: true, candidateName: true, courseName: true, status: true, issuedAt: true,
+        ruleVersion: true, replacesCertNumber: true, replacedByCertNumber: true,
+      },
+    }),
     async lockCandidateCourse(tx: Prisma.TransactionClient, candidateId: string, courseId: string) {
       await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended(${candidateId + ':' + courseId}, 0))`;
     },

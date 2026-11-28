@@ -56,6 +56,16 @@ export function reviewsRepository(prisma: PrismaClient) {
       where: { OR: [{ fromOfficerId: actor.id }, { toOfficerId: actor.id }] },
       take: 100, orderBy: { startsAt: 'desc' },
     }),
+    listOfficers: (actor: Actor) => prisma.user.findMany({
+      where: {
+        id: { not: actor.id }, role: { in: [...officerRoles] },
+        ...(actor.role === 'district_officer' ? {
+          OR: [{ role: { not: 'district_officer' } }, { districtId: actor.districtId }],
+        } : {}),
+      },
+      select: { id: true, name: true, role: true }, orderBy: [{ name: 'asc' }, { id: 'asc' }],
+      take: 100,
+    }),
     async lockOfficer(tx: Prisma.TransactionClient, id: string) {
       await tx.$queryRaw`SELECT id FROM users WHERE id = ${id}::uuid FOR UPDATE`;
     },

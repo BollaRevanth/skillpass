@@ -1,7 +1,9 @@
-const assert = require('node:assert/strict');
-const { once } = require('node:events');
-const { setTimeout } = require('node:timers/promises');
-const { test } = require('node:test');
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { setTimeout } from 'node:timers/promises';
+import { onTestFinished, test } from 'vitest';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
 const { createEvent, signHmacSha256 } = require('@skillpass/shared');
 const { createApp } = require('../services/mock-providers/dist/app.js');
 
@@ -15,10 +17,10 @@ test('event envelopes preserve valid correlation IDs and generate missing IDs', 
   assert.match(createEvent('workflow-service', 'batch.approved', {}).correlationId, /^[0-9a-f-]{36}$/);
 });
 
-test('mock providers accept messages and exercise deterministic failure modes', async t => {
+test('mock providers accept messages and exercise deterministic failure modes', async () => {
   const server = createApp(secret).listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise(resolve => server.close(resolve)));
+  onTestFinished(() => new Promise(resolve => server.close(() => resolve())));
   const base = 'http://127.0.0.1:' + server.address().port;
   const post = (path, body, headers = {}) => fetch(base + path, {
     method: 'POST',

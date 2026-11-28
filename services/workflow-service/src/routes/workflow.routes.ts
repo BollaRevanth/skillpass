@@ -40,6 +40,7 @@ export function workflowRoutes(
   router.post('/batches/:id/candidates/:candidateId/override', state, json, handlers.override);
 
   router.get('/delegations', officer, handlers.listDelegations);
+  router.get('/delegations/officers', officer, handlers.listOfficers);
   router.post('/delegations', officer, json, handlers.delegate);
 
   router.post('/certificates/:certNumber/revoke', state, json, handlers.revoke);

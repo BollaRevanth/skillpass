@@ -42,6 +42,7 @@ export function issuanceService(
 
   return {
     lookup: repository.lookup,
+    list: repository.list,
     async processWorkflow(message: ConsumeMessage) {
       const event = read(message);
       if (event.eventType === 'batch.approved') {

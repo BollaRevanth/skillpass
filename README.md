@@ -1,6 +1,6 @@
 # SkillPass
 
-SkillPass provides certificate approval, PDF issuance and delivery, public and partner verification, and a minimal React client.
+SkillPass provides certificate approval, PDF issuance and delivery, public and partner verification, and a React workspace for each demo role.
 
 ```sh
 docker compose up --build -d
@@ -21,10 +21,20 @@ The workflow, issuance, verification, and mock-provider services expose `/health
 ```sh
 npm ci
 npm test
-npm run test:compose
 ```
 
-Run the Compose tests after starting the stack. The retry test uses disposable RabbitMQ queues.
+`npm test` builds the workspace and runs the Vitest suite. Docker must be running. The suite creates a fresh Compose project with separate ports and volumes, seeds it, and removes it after the run. It exercises the full 75-candidate delivery path, duplicate replay, service outages, signed webhook recovery, database and Redis rebuild, and the UI's API proxy and SSE connection.
+
+## Browser workspace
+
+Start Compose, run `npm run seed`, and open [http://localhost:5173](http://localhost:5173). The role selector fills in a demo account. Use **Switch role** to sign in as another account, or open [Public verify](http://localhost:5173/verify) without signing in.
+
+- Training centres upload a CSV, review row errors in the browser, and submit or resubmit batches.
+- District and quality officers review pending batches and schedule leave delegations.
+- State officers publish course rule versions, record overrides, decide final approvals and name corrections, and revoke certificates.
+- Candidates review and download their PDFs and request name corrections.
+
+The earlier `npm run test:compose`, `npm run test:workflow`, and `npm run test:certificates` commands still target the default running demo stack.
 
 ## Workflow API
 

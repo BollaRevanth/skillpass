@@ -8,6 +8,7 @@ export function delegationsService(prisma: PrismaClient) {
   const reviews = reviewsRepository(prisma);
   return {
     list: reviews.listDelegations,
+    listOfficers: reviews.listOfficers,
     create(actor: Actor, toOfficerId: string, startsAt: Date, endsAt: Date, correlationId: string) {
       return transaction(prisma, async tx => {
         await reviews.lockOfficer(tx, actor.id);

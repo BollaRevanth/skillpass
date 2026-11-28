@@ -63,14 +63,16 @@ export function batchesService(prisma: PrismaClient, slaMs: number) {
   }
 
   return {
-    async list(actor: Actor, limit: number, offset: number, assignedToMe: boolean) {
-      const scope = await batches.accessFilter(actor);
-      if (!assignedToMe) return batches.list(scope, limit, offset);
+    async list(actor: Actor, limit: number, offset: number, assignedToMe: boolean, reviewOnly: boolean) {
+      const access = await batches.accessFilter(actor);
+      const filters: Prisma.BatchWhereInput[] = [access];
+      if (reviewOnly) filters.push({ status: { in: ['district_review', 'quality_review', 'state_review'] } });
+      if (!assignedToMe) return batches.list({ AND: filters }, limit, offset);
       const grants = await reviews.listDelegations(actor);
       const now = new Date();
       const principals = grants.filter(grant => grant.toOfficerId === actor.id && grant.active &&
         grant.startsAt <= now && grant.endsAt > now).map(grant => grant.fromOfficerId);
-      return batches.list({ AND: [scope, { assignedOfficerId: { in: [actor.id, ...principals] } }] }, limit, offset);
+      return batches.list({ AND: [...filters, { assignedOfficerId: { in: [actor.id, ...principals] } }] }, limit, offset);
     },
     async detail(actor: Actor, id: string) {
       const batch = await batches.detail(id, await batches.accessFilter(actor), actor.role === 'candidate' ? actor.id : undefined);

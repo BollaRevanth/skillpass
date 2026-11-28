@@ -45,11 +45,15 @@ export function createMockProviderService(state: ProviderStateRepository, webhoo
       signature: string | undefined,
       correlationId: string,
       signal: AbortSignal,
+      webhookHeaders: { eventId?: string; timestamp?: string },
     ): Promise<ReceiveResult> {
       const receivedAt = new Date().toISOString();
       const { mode, timeoutMs, failureRate } = state.getConfig()[provider];
       const log = (outcome: ProviderLog['outcome'], payload?: Record<string, unknown>) => {
-        state.append({ provider, receivedAt, correlationId, outcome, payload });
+        const signedRequest = provider === 'webhook' && outcome === 'accepted' && signature && Buffer.isBuffer(body)
+          ? { signature, rawBody: body.toString('utf8'), ...webhookHeaders }
+          : undefined;
+        state.append({ provider, receivedAt, correlationId, outcome, payload, signedRequest });
       };
 
       if (mode === 'offline') {

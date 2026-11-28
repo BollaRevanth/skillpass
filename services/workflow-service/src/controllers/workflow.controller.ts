@@ -55,7 +55,8 @@ export function workflowController({ courses, batches, certificates, delegations
     listBatches: (async (request, response) => {
       const { limit, offset } = validate(listQuery, request.query);
       const assignedToMe = validate(z.enum(['true', 'false']).optional(), request.query.assignedToMe) === 'true';
-      response.json(await batches.list(request.actor, limit, offset, assignedToMe));
+      const reviewOnly = validate(z.enum(['true', 'false']).optional(), request.query.reviewOnly) === 'true';
+      response.json(await batches.list(request.actor, limit, offset, assignedToMe, reviewOnly));
     }) satisfies RequestHandler,
     batchDetail: (async (request, response) => {
       response.json(await batches.detail(request.actor, validate(uuid, request.params.id)));
@@ -83,6 +84,9 @@ export function workflowController({ courses, batches, certificates, delegations
     }) satisfies RequestHandler,
     listDelegations: (async (request, response) => {
       response.json(await delegations.list(request.actor));
+    }) satisfies RequestHandler,
+    listOfficers: (async (request, response) => {
+      response.json(await delegations.listOfficers(request.actor));
     }) satisfies RequestHandler,
     delegate: (async (request, response) => {
       const { toOfficerId, startsAt, endsAt } = validate(delegationSchema, request.body);
